@@ -34,6 +34,7 @@ import {
   type ModuleAccessLevel,
   type TenantModuleAccessMap,
   type TenantModulePermission,
+  type TenantPlan,
   type TenantUser,
   type TenantWorkspaceData,
   type UserRole,
@@ -411,7 +412,7 @@ export function SettingsModule({
     academicYear: '2026–2027',
     currentTerm: 'Term 1',
     currency: 'KES' as CurrencyCode,
-    plan: 'Enterprise' as 'Enterprise' | 'Growth',
+    plan: 'Standard' as TenantPlan,
     location: '',
     gradesText: KENYAN_CBC_GRADES.join(', '),
     subjectsText: KENYAN_CBC_SUBJECTS.join(', '),
@@ -1825,13 +1826,14 @@ export function SettingsModule({
                     onChange={(e) =>
                       setProvisionForm({
                         ...provisionForm,
-                        plan: e.target.value as 'Enterprise' | 'Growth',
+                        plan: e.target.value as TenantPlan,
                       })
                     }
                     className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                   >
-                    <option value="Enterprise">Enterprise</option>
-                    <option value="Growth">Growth</option>
+                    <option value="Basic">Basic (KES 45,000/yr · &lt;450 learners)</option>
+                    <option value="Standard">Standard (KES 60,000/yr · 451–700 learners)</option>
+                    <option value="Premium">Premium (KES 75,000/yr · 701+ learners)</option>
                   </select>
                 </div>
 

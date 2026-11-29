@@ -9,8 +9,12 @@ import {
   buildDefaultLevelSubjectsMap,
   buildDefaultLevelWeeklyLessonsMap,
   CLASS_TEACHER_SUBJECT_TOKEN,
+  computeAccessExpiryIso,
   computeAssessmentGrade,
+  computeSchoolGroupFee,
+  DEFAULT_ROLE_MODULE_ACCESS,
   DEFAULT_ROLE_MODULES,
+  DEFAULT_SCHOOL_GROUP_PRICING,
   DEFAULT_SUBJECT_WEEKLY_LESSONS,
   DEFAULT_TENANT_BRANDING,
   DEFAULT_TIER_LEARNER_CAPS,
@@ -44,16 +48,19 @@ import {
   isDateInLeaveChit,
   isSingleTeacherGrade,
   isTeacherAssignedToCohort,
+  isTenantAccessExpired,
   KENYAN_BELL_SCHEDULE,
   KENYAN_CBC_CLUSTERS,
   KENYAN_CBC_GRADES,
   KENYAN_CBC_SUBJECTS,
   MAX_FEE_VOTELINES,
+  normalizeTenantPlan,
   validatePasswordStrength,
   type AcademicDocumentStatus,
   type AcademicSubmissionDeadlineConfig,
   type AcademicTerm,
   type AcademicYear,
+  type AccessPeriodUnit,
   type AdminAuditEntry,
   type AdmissionApplication,
   type AdmissionStage,
@@ -76,6 +83,8 @@ import {
   type DayOfWeek,
   type DevCollectionStorageStat,
   type DevPlatformTelemetry,
+  type DevSchoolGroupsOverview,
+  type DevSchoolGroupSummary,
   type DevTenantTelemetryRow,
   type DirectMessage,
   type EtimsVerificationRecord,
@@ -94,6 +103,12 @@ import {
   type FeeWaiverMode,
   type FeeWaiverRecord,
   type FinanceAuditEntry,
+  type GroupAuditAction,
+  type GroupAuditEntry,
+  type GroupConsolidatedAnalytics,
+  type GroupDirectorAnalyticsPayload,
+  type GroupDirectorGroupDescriptor,
+  type GroupSchoolAnalyticsRow,
   type IndependentVotelineItem,
   type IndependentVotelinePayment,
   type LeaveOutChit,
@@ -130,6 +145,10 @@ import {
   type SchemeOfWork,
   type SchemeOfWorkWeek,
   type SchoolExpense,
+  type SchoolGroup,
+  type SchoolGroupPaymentStatus,
+  type SchoolGroupPricingConfig,
+  type SchoolGroupStatus,
   type StaffAttendanceRecord,
   type StaffCategory,
   type Student,
@@ -152,6 +171,7 @@ import {
   type TenantMpesaConfig,
   type TenantPlan,
   type TenantStatus,
+  type TenantSubscriptionPayment,
   type TenantUser,
   type TenantWorkspaceData,
   type TimetableLesson,
@@ -186,6 +206,9 @@ import {
   type DatabaseState,
   type StoredTenantUser,
 } from './seed.ts';
+import { upgradeExistingStRaphaelIfNeeded } from './seedStRaphael.ts';
+import { distributeStRaphaelIntoThreeTenantsIfNeeded } from './seedThreeTenants.ts';
+import { distributeIntoTwelveSchoolsIfNeeded } from './seedTwelveTenants.ts';
 import {
   DEVELOPER_EMAIL,
   generateOneTimePassword,
@@ -196,6 +219,19 @@ import {
 } from './middleware/adminAuth.ts';
 import { isSmsProviderConfigured, sendSms, SmsNotConfiguredError } from './lib/sms.ts';
 import { solveTimetable, type SolverDay, type SolverPlacement } from './lib/timetableSolver.ts';
+import {
+  decodePartitionFromKv,
+  encodePartitionForKv,
+  mergeTenantPartitionIntoState,
+  partitionDatabaseState,
+  readSnapshotsFromDirectory,
+  reassembleDatabaseState,
+  resolveSnapshotDir,
+  writeSnapshotsToDirectory,
+  type PlatformPartitionSlice,
+  type PortableTenantBackup,
+  type TenantPartitionSlice,
+} from './lib/databasePartitions.ts';
 
 // Set DATA_DIR to a persistent disk path in production (e.g. /var/data on Render).
 // On Vercel the filesystem is read-only except /tmp, which is per-instance and
@@ -208,10 +244,21 @@ const DATA_DIR = process.env.DATA_DIR
 const DB_FILE = path.join(DATA_DIR, 'elimunest-db.json');
 const LEGACY_DB_FILE = path.join(DATA_DIR, 'scholara-db.json');
 const KV_STATE_KEY = process.env.ELIMUNEST_KV_KEY?.trim() || 'elimunest:db:v1';
+const KV_V2_PREFIX = process.env.ELIMUNEST_KV_PREFIX?.trim() || 'elimunest:db:v2';
 
 interface KvRestConfig {
   url: string;
   token: string;
+}
+
+interface KvManifestV2 {
+  version: 2;
+  updatedAt: string;
+  tenantIds: string[];
+  platformChunks: number;
+  platformSha256: string;
+  tenantChunks: Record<string, number>;
+  tenantSha256: Record<string, string>;
 }
 
 function resolveKvConfig(): KvRestConfig | null {
@@ -300,9 +347,18 @@ const SEEDED_OAKRIDGE_TEACHER_SUBJECTS: Record<string, string[]> = {
 
 export class ConflictError extends Error {
   statusCode: number;
-  constructor(message: string, statusCode = 409) {
+  code?: string;
+  meta?: Record<string, unknown>;
+  constructor(
+    message: string,
+    statusCode = 409,
+    code?: string,
+    meta?: Record<string, unknown>
+  ) {
     super(message);
     this.statusCode = statusCode;
+    this.code = code;
+    this.meta = meta;
   }
 }
 
@@ -319,6 +375,9 @@ export class TenantStore {
   private initPromise: Promise<void> | null = null;
   private kvHydrationPromise: Promise<void> | null = null;
   private kvSyncChain: Promise<void> = Promise.resolve();
+  private lastKvPartitionHashes = new Map<string, string>();
+  private lastKvManifestKey = '';
+  private snapshotSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(onBroadcast?: (tenantId: string, eventType: string, payload: unknown) => void) {
     this.onBroadcast = onBroadcast;
@@ -421,6 +480,27 @@ export class TenantStore {
     await this.developerEnsurePromise;
   }
 
+  private async kvGetRaw(kv: KvRestConfig, key: string): Promise<string | null> {
+    const resp = await fetch(`${kv.url}/get/${encodeURIComponent(key)}`, {
+      headers: { Authorization: `Bearer ${kv.token}` },
+    });
+    if (!resp.ok) return null;
+    const body = (await resp.json()) as { result?: string | null };
+    return typeof body?.result === 'string' && body.result.trim() ? body.result : null;
+  }
+
+  private async kvSetRaw(kv: KvRestConfig, key: string, value: string): Promise<boolean> {
+    const resp = await fetch(`${kv.url}/set/${encodeURIComponent(key)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        'Content-Type': 'text/plain',
+      },
+      body: value,
+    });
+    return resp.ok;
+  }
+
   private async hydrateFromKvIfConfigured(): Promise<void> {
     await this.ensureInitialized();
     const kv = resolveKvConfig();
@@ -428,13 +508,57 @@ export class TenantStore {
     if (!this.kvHydrationPromise) {
       this.kvHydrationPromise = (async () => {
         try {
-          const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_STATE_KEY)}`, {
-            headers: { Authorization: `Bearer ${kv.token}` },
-          });
-          if (!resp.ok) return;
-          const body = (await resp.json()) as { result?: string | null };
-          if (typeof body?.result === 'string' && body.result.trim()) {
-            const parsed = JSON.parse(body.result) as DatabaseState;
+          // 1. Prefer partitioned & gzipped v2 storage (stays safely under Upstash 1MB REST request limits)
+          const manifestRaw = await this.kvGetRaw(kv, `${KV_V2_PREFIX}:manifest`);
+          if (manifestRaw) {
+            const manifest = JSON.parse(manifestRaw) as KvManifestV2;
+            if (manifest?.version === 2 && Array.isArray(manifest.tenantIds)) {
+              const pCount = Math.max(1, Number(manifest.platformChunks || 1));
+              const platformChunks = await Promise.all(
+                Array.from({ length: pCount }, (_, idx) =>
+                  this.kvGetRaw(kv, `${KV_V2_PREFIX}:platform:c${idx}`)
+                )
+              );
+              if (platformChunks.every((c) => typeof c === 'string')) {
+                const platform = decodePartitionFromKv<PlatformPartitionSlice>(
+                  platformChunks as string[]
+                );
+                const tenantSlices = await Promise.all(
+                  manifest.tenantIds.map(async (tid) => {
+                    const cCount = Math.max(1, Number(manifest.tenantChunks?.[tid] || 1));
+                    const chunks = await Promise.all(
+                      Array.from({ length: cCount }, (_, idx) =>
+                        this.kvGetRaw(kv, `${KV_V2_PREFIX}:tenant:${tid}:c${idx}`)
+                      )
+                    );
+                    if (chunks.some((c) => typeof c !== 'string')) {
+                      throw new Error(`Incomplete KV partition for tenant ${tid}`);
+                    }
+                    return decodePartitionFromKv<TenantPartitionSlice>(chunks as string[]);
+                  })
+                );
+
+                const assembled = reassembleDatabaseState(platform, tenantSlices);
+                const { state: migrated } = this.migrateAndNormalizeState(assembled, false);
+                this.lastKvPartitionHashes.clear();
+                this.lastKvPartitionHashes.set('platform', manifest.platformSha256 || '');
+                for (const tid of manifest.tenantIds) {
+                  if (manifest.tenantSha256?.[tid]) {
+                    this.lastKvPartitionHashes.set(tid, manifest.tenantSha256[tid]);
+                  }
+                }
+                this.lastKvManifestKey = `${manifest.platformSha256}:${manifest.tenantIds.join(',')}`;
+                this.state = migrated;
+                this.writeDiskOnly(migrated);
+                return;
+              }
+            }
+          }
+
+          // 2. Fallback: read legacy v1 single-key KV snapshot and upgrade to partitioned v2
+          const legacyRaw = await this.kvGetRaw(kv, KV_STATE_KEY);
+          if (legacyRaw) {
+            const parsed = JSON.parse(legacyRaw) as DatabaseState;
             if (
               parsed &&
               Array.isArray(parsed.tenants) &&
@@ -443,10 +567,12 @@ export class TenantStore {
               const { state: migrated } = this.migrateAndNormalizeState(parsed, false);
               this.state = migrated;
               this.writeDiskOnly(migrated);
+              await this.writeStateToKv(migrated);
               return;
             }
           }
-          // KV has no snapshot yet: seed it from current state if non-empty
+
+          // 3. Fresh KV deployment: seed v2 partitions from bundled snapshot / initialized state
           if (this.state.tenants.length > 0 || this.state.users.length > 0) {
             await this.writeStateToKv(this.state);
           }
@@ -470,15 +596,75 @@ export class TenantStore {
     const kv = resolveKvConfig();
     if (!kv) return;
     try {
-      const serialized = JSON.stringify(nextState);
-      await fetch(`${kv.url}/set/${encodeURIComponent(KV_STATE_KEY)}`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${kv.token}`,
-          'Content-Type': 'text/plain',
-        },
-        body: serialized,
-      });
+      const { platform, tenants } = partitionDatabaseState(nextState);
+      const encodedPlatform = encodePartitionForKv(platform);
+      const uploadTasks: Promise<boolean>[] = [];
+      let anyChanged = false;
+
+      if (this.lastKvPartitionHashes.get('platform') !== encodedPlatform.sha256) {
+        anyChanged = true;
+        for (let idx = 0; idx < encodedPlatform.chunks.length; idx += 1) {
+          uploadTasks.push(
+            this.kvSetRaw(kv, `${KV_V2_PREFIX}:platform:c${idx}`, encodedPlatform.chunks[idx])
+          );
+        }
+      }
+
+      const tenantIds: string[] = [];
+      const tenantChunks: Record<string, number> = {};
+      const tenantSha256: Record<string, string> = {};
+
+      for (const [tid, slice] of tenants) {
+        tenantIds.push(tid);
+        const encoded = encodePartitionForKv(slice);
+        tenantChunks[tid] = encoded.chunks.length;
+        tenantSha256[tid] = encoded.sha256;
+        if (this.lastKvPartitionHashes.get(tid) !== encoded.sha256) {
+          anyChanged = true;
+          for (let idx = 0; idx < encoded.chunks.length; idx += 1) {
+            uploadTasks.push(
+              this.kvSetRaw(kv, `${KV_V2_PREFIX}:tenant:${tid}:c${idx}`, encoded.chunks[idx])
+            );
+          }
+        }
+      }
+
+      const manifestSig = `${encodedPlatform.sha256}:${tenantIds.map((id) => `${id}=${tenantSha256[id]}`).join(',')}`;
+      if (!anyChanged && manifestSig === this.lastKvManifestKey) {
+        return;
+      }
+
+      if (uploadTasks.length > 0) {
+        const results = await Promise.all(uploadTasks);
+        if (results.some((ok) => !ok)) {
+          throw new Error('One or more KV partition writes failed');
+        }
+      }
+
+      const manifest: KvManifestV2 = {
+        version: 2,
+        updatedAt: new Date().toISOString(),
+        tenantIds,
+        platformChunks: encodedPlatform.chunks.length,
+        platformSha256: encodedPlatform.sha256,
+        tenantChunks,
+        tenantSha256,
+      };
+      const manifestOk = await this.kvSetRaw(
+        kv,
+        `${KV_V2_PREFIX}:manifest`,
+        JSON.stringify(manifest)
+      );
+      if (!manifestOk) {
+        throw new Error('Failed to write KV v2 manifest');
+      }
+
+      this.lastKvPartitionHashes.clear();
+      this.lastKvPartitionHashes.set('platform', encodedPlatform.sha256);
+      for (const tid of tenantIds) {
+        this.lastKvPartitionHashes.set(tid, tenantSha256[tid]);
+      }
+      this.lastKvManifestKey = manifestSig;
     } catch (err) {
       console.warn('[elimuNest] Remote KV persist failed:', err);
     }
@@ -502,6 +688,21 @@ export class TenantStore {
           if (dirty) {
             this.persist(migrated);
           }
+          return migrated;
+        }
+      }
+
+      // Fresh environment (e.g., Vercel serverless cold start or fresh GitHub clone):
+      // hydrate all partitioned tenants from bundled seed-snapshots/ so zero tenants are lost.
+      const snapshotDir = resolveSnapshotDir();
+      if (snapshotDir) {
+        const loadedSnapshot = readSnapshotsFromDirectory(snapshotDir);
+        if (loadedSnapshot && loadedSnapshot.state.tenants.length > 0) {
+          const { state: migrated } = this.migrateAndNormalizeState(loadedSnapshot.state, false);
+          this.writeDiskOnly(migrated);
+          console.log(
+            `[elimuNest] Hydrated ${migrated.tenants.length} tenants (${migrated.students.length} students) from partitioned snapshot (${snapshotDir}).`
+          );
           return migrated;
         }
       }
@@ -756,12 +957,17 @@ export class TenantStore {
               dirty = true;
             }
 
+            const normPlan = normalizeTenantPlan(t.plan);
+            if (t.plan !== normPlan) {
+              t.plan = normPlan;
+              dirty = true;
+            }
             if (!t.status) {
               t.status = 'Active';
               dirty = true;
             }
             if (typeof t.learnerCap !== 'number' || !Number.isFinite(t.learnerCap) || t.learnerCap <= 0) {
-              t.learnerCap = DEFAULT_TIER_LEARNER_CAPS[t.plan] || 600;
+              t.learnerCap = DEFAULT_TIER_LEARNER_CAPS[normPlan] || 700;
               dirty = true;
             }
             if (!t.subscriptionCycle) {
@@ -770,6 +976,20 @@ export class TenantStore {
             }
             if (!t.renewalDate) {
               t.renewalDate = '2027-08-31';
+              dirty = true;
+            }
+            if (!t.accessExpiresAt && t.renewalDate) {
+              t.accessExpiresAt = /^\d{4}-\d{2}-\d{2}$/.test(t.renewalDate)
+                ? `${t.renewalDate}T23:59:59.999Z`
+                : t.renewalDate;
+              dirty = true;
+            }
+            if (t.autoFreezeOnExpiry === undefined) {
+              t.autoFreezeOnExpiry = true;
+              dirty = true;
+            }
+            if (!Array.isArray(t.paymentHistory)) {
+              t.paymentHistory = [];
               dirty = true;
             }
             if (!t.emailDomain) {
@@ -1286,6 +1506,14 @@ export class TenantStore {
             parsed.lifecycleAuditLogs = [];
             dirty = true;
           }
+          if (!Array.isArray(parsed.schoolGroups)) {
+            parsed.schoolGroups = [];
+            dirty = true;
+          }
+          if (!Array.isArray(parsed.groupAuditLogs)) {
+            parsed.groupAuditLogs = [];
+            dirty = true;
+          }
 
           parsed.tenants.forEach((t) => {
             let tenantYears = parsed.academicYears!.filter((y) => y.tenantId === t.id);
@@ -1496,6 +1724,37 @@ export class TenantStore {
       }
     }
 
+    if (
+      upgradeExistingStRaphaelIfNeeded(parsed, {
+        statutorySchedules: parsed.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES,
+        computeStatutoryDeductions,
+      })
+    ) {
+      dirty = true;
+    }
+
+    const threeTenantsRes = distributeStRaphaelIntoThreeTenantsIfNeeded(parsed, {
+      periodTimes: PERIOD_TIMES,
+      statutorySchedules: parsed.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES,
+      computeStatutoryDeductions,
+      hashWebhook: (secret: string) => this.hashWebhookSecret(secret),
+      mustChangePassword: process.env.NODE_ENV === 'production',
+    });
+    if (threeTenantsRes.changed) {
+      dirty = true;
+    }
+
+    const twelveTenantsRes = distributeIntoTwelveSchoolsIfNeeded(parsed, {
+      periodTimes: PERIOD_TIMES,
+      statutorySchedules: parsed.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES,
+      computeStatutoryDeductions,
+      hashWebhook: (secret: string) => this.hashWebhookSecret(secret),
+      mustChangePassword: process.env.NODE_ENV === 'production',
+    });
+    if (twelveTenantsRes.changed) {
+      dirty = true;
+    }
+
     return { state: parsed, dirty };
   }
 
@@ -1507,12 +1766,42 @@ export class TenantStore {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
     const tmpFile = `${DB_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(nextState, null, 2), 'utf-8');
+    fs.writeFileSync(tmpFile, JSON.stringify(nextState), 'utf-8');
     fs.renameSync(tmpFile, DB_FILE);
+  }
+
+  private scheduleLocalSnapshotSync(nextState: DatabaseState) {
+    if (
+      process.env.NODE_ENV === 'test' ||
+      process.env.NODE_ENV === 'production' ||
+      Boolean(process.env.VITEST) ||
+      Boolean(process.env.VERCEL)
+    ) {
+      return;
+    }
+    const localSnapshotDir = path.resolve(process.cwd(), 'seed-snapshots');
+    if (!fs.existsSync(path.join(localSnapshotDir, 'manifest.json'))) {
+      return;
+    }
+    if (this.snapshotSyncTimer) {
+      clearTimeout(this.snapshotSyncTimer);
+    }
+    this.snapshotSyncTimer = setTimeout(() => {
+      this.snapshotSyncTimer = null;
+      try {
+        writeSnapshotsToDirectory(nextState, localSnapshotDir);
+      } catch (err) {
+        console.warn('[elimuNest] Background seed-snapshots sync failed:', err);
+      }
+    }, 800);
+    if (typeof this.snapshotSyncTimer.unref === 'function') {
+      this.snapshotSyncTimer.unref();
+    }
   }
 
   private persist(nextState: DatabaseState = this.state) {
     this.writeDiskOnly(nextState);
+    this.scheduleLocalSnapshotSync(nextState);
     if (process.env.NODE_ENV !== 'test' && !process.env.VITEST && isKvConfigured()) {
       this.kvSyncChain = this.kvSyncChain.then(() => this.writeStateToKv(nextState));
     }
@@ -1544,11 +1833,51 @@ export class TenantStore {
     };
   }
 
-  restoreDatabaseState(rawInput: unknown): {
+  exportTenantBackup(tenantId: string): PortableTenantBackup {
+    const cleanTid = tenantId.trim();
+    const { tenants } = partitionDatabaseState(this.state);
+    const slice = tenants.get(cleanTid);
+    if (!slice) {
+      throw new ConflictError(`Tenant "${cleanTid}" was not found for export.`, 404);
+    }
+    const slug = slice.tenant.slug || cleanTid;
+    return {
+      kind: 'elimunest-tenant-snapshot',
+      formatVersion: 2,
+      exportedAt: new Date().toISOString(),
+      fileName: `elimunest-tenant-${slug}-${new Date().toISOString().slice(0, 10)}.json`,
+      tenantPartition: JSON.parse(JSON.stringify(slice)) as TenantPartitionSlice,
+    };
+  }
+
+  restoreDatabaseState(
+    rawInput: unknown,
+    options?: { mode?: 'replace' | 'merge' }
+  ): {
     restoredTenants: number;
     restoredUsers: number;
     restoredStudents: number;
   } {
+    // Support restoring a single portable tenant snapshot without erasing existing tenants
+    if (
+      rawInput &&
+      typeof rawInput === 'object' &&
+      (rawInput as { kind?: unknown }).kind === 'elimunest-tenant-snapshot' &&
+      (rawInput as { tenantPartition?: TenantPartitionSlice }).tenantPartition?.tenant?.id
+    ) {
+      const backup = rawInput as PortableTenantBackup;
+      const merged = mergeTenantPartitionIntoState(this.state, backup.tenantPartition);
+      const { state: migrated } = this.migrateAndNormalizeState(merged, true);
+      this.state = migrated;
+      this.persist(migrated);
+      this.syncTenant(backup.tenantPartition.tenant.id, 'database:restored');
+      return {
+        restoredTenants: 1,
+        restoredUsers: backup.tenantPartition.users.length,
+        restoredStudents: backup.tenantPartition.students.length,
+      };
+    }
+
     const candidate =
       rawInput && typeof rawInput === 'object' && 'state' in rawInput
         ? (rawInput as { state: unknown }).state
@@ -1566,6 +1895,25 @@ export class TenantStore {
     }
 
     const cloned = JSON.parse(JSON.stringify(candidate)) as DatabaseState;
+    if (options?.mode === 'merge') {
+      const { tenants: incomingTenants } = partitionDatabaseState(cloned);
+      let working = this.state;
+      for (const [, slice] of incomingTenants) {
+        working = mergeTenantPartitionIntoState(working, slice);
+      }
+      const { state: migrated } = this.migrateAndNormalizeState(working, true);
+      this.state = migrated;
+      this.persist(migrated);
+      for (const [tid] of incomingTenants) {
+        this.syncTenant(tid, 'database:restored');
+      }
+      return {
+        restoredTenants: incomingTenants.size,
+        restoredUsers: (cloned.users || []).length,
+        restoredStudents: (cloned.students || []).length,
+      };
+    }
+
     const { state: migrated } = this.migrateAndNormalizeState(cloned, true);
     this.state = migrated;
     this.persist(migrated);
@@ -1626,16 +1974,102 @@ export class TenantStore {
     return tenant;
   }
 
+  private normalizeExpiryTimestamp(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new ConflictError('Access expiry date/time cannot be empty.', 400);
+    }
+    const isoCandidate = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? `${trimmed}T23:59:59.999Z`
+      : trimmed;
+    const ms = Date.parse(isoCandidate);
+    if (!Number.isFinite(ms)) {
+      throw new ConflictError(`Invalid access expiry date/time "${raw}".`, 400);
+    }
+    return new Date(ms).toISOString();
+  }
+
+  enforceTenantAccessExpiry(tenant: Tenant, nowMs = Date.now()): boolean {
+    if (tenant.status === 'Suspended') return false;
+    if (!isTenantAccessExpired(tenant, nowMs)) return false;
+
+    const expiryLabel = tenant.accessExpiresAt || tenant.renewalDate || 'the configured deadline';
+    const formattedDate = Number.isFinite(Date.parse(expiryLabel))
+      ? new Date(Date.parse(expiryLabel)).toLocaleString('en-US', {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        })
+      : expiryLabel;
+
+    tenant.status = 'Suspended';
+    tenant.suspendedAt = new Date(nowMs).toISOString();
+    tenant.suspendedBy = 'system:auto-kill-switch';
+    tenant.suspensionReason = `Access period lapsed on ${formattedDate}. All modules are automatically frozen until subscription payment is settled.`;
+
+    if (!Array.isArray(this.state.adminAuditLogs)) {
+      this.state.adminAuditLogs = [];
+    }
+    this.state.adminAuditLogs.unshift({
+      id: `auto-ks-${randomUUID().slice(0, 8)}`,
+      timestamp: tenant.suspendedAt,
+      actorRole: 'Developer',
+      actorEmail: 'system@elimunest.platform',
+      action: 'KILL_SWITCH_SUSPEND',
+      tenantId: tenant.id,
+      tenantName: tenant.name,
+      summary: `AUTO KILL SWITCH ENGAGED: ${tenant.name} access period lapsed on ${formattedDate}. All modules frozen pending subscription payment.`,
+    });
+    if (this.state.adminAuditLogs.length > 300) {
+      this.state.adminAuditLogs = this.state.adminAuditLogs.slice(0, 300);
+    }
+
+    this.persist();
+    this.syncTenant(tenant.id, 'tenant:auto-kill-switch');
+    return true;
+  }
+
+  enforceAllTenantsAccessExpiry(nowMs = Date.now()): number {
+    let frozenCount = 0;
+    for (const tenant of this.state.tenants) {
+      if (this.enforceTenantAccessExpiry(tenant, nowMs)) {
+        frozenCount += 1;
+      }
+    }
+    return frozenCount;
+  }
+
   getTenantById(tenantId: string): Tenant {
-    return this.requireTenant(tenantId);
+    const tenant = this.requireTenant(tenantId);
+    this.enforceTenantAccessExpiry(tenant);
+    return tenant;
   }
 
   getTenantStatus(tenantId: string): TenantStatus | null {
     const found = this.state.tenants.find((t) => t.id === tenantId);
-    return found ? found.status || 'Active' : null;
+    if (!found) return null;
+    this.enforceTenantAccessExpiry(found);
+    return found.status || 'Active';
+  }
+
+  getTenantStatusInfo(tenantId: string): {
+    status: TenantStatus;
+    reason?: string;
+    accessExpiresAt?: string;
+    tenantName: string;
+  } | null {
+    const found = this.state.tenants.find((t) => t.id === tenantId);
+    if (!found) return null;
+    this.enforceTenantAccessExpiry(found);
+    return {
+      status: found.status || 'Active',
+      reason: found.suspensionReason,
+      accessExpiresAt: found.accessExpiresAt,
+      tenantName: found.name,
+    };
   }
 
   listTenants(): Tenant[] {
+    this.enforceAllTenantsAccessExpiry();
     return this.state.tenants;
   }
 
@@ -1650,6 +2084,8 @@ export class TenantStore {
       learnerCap?: number;
       subscriptionCycle?: SubscriptionCycle;
       renewalDate?: string;
+      accessExpiresAt?: string;
+      autoFreezeOnExpiry?: boolean;
       status?: TenantStatus;
       suspensionReason?: string;
       suspendedAt?: string;
@@ -1662,8 +2098,17 @@ export class TenantStore {
       tenant.learnerCap = Math.round(patch.learnerCap);
     }
     if (patch.subscriptionCycle) tenant.subscriptionCycle = patch.subscriptionCycle;
-    if (patch.renewalDate !== undefined && patch.renewalDate.trim()) {
-      tenant.renewalDate = patch.renewalDate.trim();
+    if (patch.accessExpiresAt !== undefined && patch.accessExpiresAt.trim()) {
+      const normalizedIso = this.normalizeExpiryTimestamp(patch.accessExpiresAt);
+      tenant.accessExpiresAt = normalizedIso;
+      tenant.renewalDate = normalizedIso.slice(0, 10);
+    } else if (patch.renewalDate !== undefined && patch.renewalDate.trim()) {
+      const cleanDate = patch.renewalDate.trim();
+      tenant.renewalDate = cleanDate;
+      tenant.accessExpiresAt = this.normalizeExpiryTimestamp(cleanDate);
+    }
+    if (patch.autoFreezeOnExpiry !== undefined) {
+      tenant.autoFreezeOnExpiry = patch.autoFreezeOnExpiry;
     }
     if (patch.status) {
       tenant.status = patch.status;
@@ -1678,12 +2123,104 @@ export class TenantStore {
         tenant.suspendedBy = undefined;
       }
     }
-    this.persist();
-    this.syncTenant(tenantId, 'tenant:lifecycle-updated');
+    const autoFroze = this.enforceTenantAccessExpiry(tenant);
+    if (!autoFroze) {
+      this.persist();
+      this.syncTenant(tenantId, 'tenant:lifecycle-updated');
+    }
     return tenant;
   }
 
+  recordTenantSubscriptionPayment(
+    tenantId: string,
+    input: {
+      amount: number;
+      currency?: CurrencyCode;
+      method: PaymentMethod;
+      reference: string;
+      durationValue?: number;
+      durationUnit?: AccessPeriodUnit;
+      accessExpiresAt?: string;
+      notes?: string;
+      recordedBy: string;
+      plan?: TenantPlan;
+      subscriptionCycle?: SubscriptionCycle;
+    }
+  ): { tenant: Tenant; payment: TenantSubscriptionPayment } {
+    const tenant = this.requireTenant(tenantId);
+    const amount = Number(input.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new ConflictError('Subscription payment amount must be greater than zero.', 400);
+    }
+    const reference = (input.reference || '').trim();
+    if (!reference) {
+      throw new ConflictError('Enter a valid payment reference / transaction code.', 400);
+    }
+
+    const now = new Date();
+    const nowMs = now.getTime();
+    let newExpiresIso: string;
+    let periodLabel: string;
+
+    if (input.accessExpiresAt && input.accessExpiresAt.trim()) {
+      newExpiresIso = this.normalizeExpiryTimestamp(input.accessExpiresAt);
+      if (Date.parse(newExpiresIso) <= nowMs) {
+        throw new ConflictError('New subscription expiry date/time must be in the future.', 400);
+      }
+      periodLabel = `Paid until ${newExpiresIso.slice(0, 10)}`;
+    } else {
+      const durationValue = Number(input.durationValue);
+      const durationUnit: AccessPeriodUnit = input.durationUnit || 'days';
+      if (!Number.isFinite(durationValue) || durationValue <= 0) {
+        throw new ConflictError('Specify a valid renewal duration (> 0) or expiry date.', 400);
+      }
+      // If current access period is still active in the future, stack onto it; if expired/frozen, start from now.
+      const existingMs = tenant.accessExpiresAt ? Date.parse(tenant.accessExpiresAt) : NaN;
+      const baseDate =
+        Number.isFinite(existingMs) && existingMs > nowMs ? new Date(existingMs) : now;
+      newExpiresIso = computeAccessExpiryIso(durationValue, durationUnit, baseDate);
+      const unitLabel = durationValue === 1 ? durationUnit.slice(0, -1) : durationUnit;
+      periodLabel = `${durationValue} ${unitLabel}`;
+    }
+
+    if (input.plan) tenant.plan = input.plan;
+    if (input.subscriptionCycle) tenant.subscriptionCycle = input.subscriptionCycle;
+
+    const payment: TenantSubscriptionPayment = {
+      id: `subpay-${randomUUID().slice(0, 8)}`,
+      tenantId: tenant.id,
+      amount: Math.round(amount * 100) / 100,
+      currency: input.currency || tenant.currency || DEFAULT_CURRENCY,
+      method: input.method || 'Mobile Money',
+      reference,
+      periodLabel,
+      paidAt: now.toISOString(),
+      previousExpiresAt: tenant.accessExpiresAt,
+      newExpiresAt: newExpiresIso,
+      recordedBy: input.recordedBy,
+      notes: input.notes?.trim() || undefined,
+    };
+
+    if (!Array.isArray(tenant.paymentHistory)) tenant.paymentHistory = [];
+    tenant.paymentHistory.unshift(payment);
+    tenant.lastPaymentAt = payment.paidAt;
+    tenant.lastPaymentAmount = payment.amount;
+    tenant.lastPaymentReference = payment.reference;
+    tenant.accessExpiresAt = newExpiresIso;
+    tenant.renewalDate = newExpiresIso.slice(0, 10);
+    tenant.autoFreezeOnExpiry = true;
+    tenant.status = 'Active';
+    tenant.suspensionReason = undefined;
+    tenant.suspendedAt = undefined;
+    tenant.suspendedBy = undefined;
+
+    this.persist();
+    this.syncTenant(tenant.id, 'tenant:subscription-paid');
+    return { tenant, payment };
+  }
+
   getPlatformTelemetrySnapshot(wsConnectedClients = 0): DevPlatformTelemetry {
+    this.enforceAllTenantsAccessExpiry();
     let diskBytes = 0;
     try {
       if (fs.existsSync(DB_FILE)) {
@@ -1744,9 +2281,9 @@ export class TenantStore {
     if (diskBytes === 0) diskBytes = serializedBytes;
 
     const byPlan: Record<TenantPlan, number> = {
-      Starter: 0,
-      Growth: 0,
-      Enterprise: 0,
+      Basic: 0,
+      Standard: 0,
+      Premium: 0,
     };
     let activeTenants = 0;
     let trialTenants = 0;
@@ -1762,10 +2299,7 @@ export class TenantStore {
       else if (status === 'Trial') trialTenants += 1;
       else activeTenants += 1;
 
-      const plan: TenantPlan =
-        tenant.plan === 'Starter' || tenant.plan === 'Growth' || tenant.plan === 'Enterprise'
-          ? tenant.plan
-          : 'Growth';
+      const plan: TenantPlan = normalizeTenantPlan(tenant.plan);
       byPlan[plan] += 1;
 
       const tenantStudents = this.state.students.filter((s) => s.tenantId === tenant.id && !s.deleted);
@@ -1826,7 +2360,7 @@ export class TenantStore {
 
     const pendingAdmissions = this.state.admissions.filter((a) => a.stage !== 'Enrolled').length;
     const totalStaffAccounts = (this.state.users || []).filter(
-      (u) => u.tenantId !== 'platform'
+      (u) => u.tenantId !== 'platform' && u.tenantId !== 'group'
     ).length;
     const mem = process.memoryUsage();
     const persistenceMeta = getStoragePersistenceMeta();
@@ -1890,7 +2424,7 @@ export class TenantStore {
   private getTenantLearnerCap(tenant: Tenant): number {
     return typeof tenant.learnerCap === 'number' && tenant.learnerCap > 0
       ? tenant.learnerCap
-      : DEFAULT_TIER_LEARNER_CAPS[tenant.plan] || 600;
+      : DEFAULT_TIER_LEARNER_CAPS[normalizeTenantPlan(tenant.plan)] || 700;
   }
 
   private assertLearnerCap(tenant: Tenant, additionalCount = 1) {
@@ -1979,7 +2513,14 @@ export class TenantStore {
   }
 
   getWorkspace(tenantId: string, authUser?: TenantUser): TenantWorkspaceData {
+    if (authUser?.role === 'Group Director') {
+      throw new ConflictError(
+        'Forbidden: Group Directors have centralized read-only group analytics access only and cannot access or modify individual school tenant workspaces.',
+        403
+      );
+    }
     const tenant = this.requireTenant(tenantId);
+    this.enforceTenantAccessExpiry(tenant);
     const tenantStudentsAll = this.state.students.filter((s) => s.tenantId === tenantId);
     const allStudents = tenantStudentsAll.filter((s) => !s.deleted);
     const archivedStudentsCount = tenantStudentsAll.filter((s) => Boolean(s.deleted)).length;
@@ -2521,6 +3062,11 @@ export class TenantStore {
     learnerCap?: number;
     subscriptionCycle?: SubscriptionCycle;
     renewalDate?: string;
+    accessStartsAt?: string;
+    accessExpiresAt?: string;
+    accessDurationValue?: number;
+    accessDurationUnit?: AccessPeriodUnit;
+    autoFreezeOnExpiry?: boolean;
     location: string;
     contactEmail?: string;
     contactPhone?: string;
@@ -2553,13 +3099,42 @@ export class TenantStore {
       logoDataUrl: input.branding?.logoDataUrl || '',
       tagline: input.branding?.tagline?.trim() || '',
     };
-    const resolvedPlan: TenantPlan = input.plan || 'Growth';
+    const resolvedPlan: TenantPlan = normalizeTenantPlan(input.plan || 'Standard');
     const resolvedCap =
       typeof input.learnerCap === 'number' && Number.isFinite(input.learnerCap) && input.learnerCap > 0
         ? Math.round(input.learnerCap)
         : DEFAULT_TIER_LEARNER_CAPS[resolvedPlan];
-    const defaultRenewal = new Date();
-    defaultRenewal.setFullYear(defaultRenewal.getFullYear() + 1);
+    const accessStartsAt =
+      input.accessStartsAt && Number.isFinite(Date.parse(input.accessStartsAt))
+        ? new Date(Date.parse(input.accessStartsAt)).toISOString()
+        : new Date().toISOString();
+
+    let resolvedExpiresAt: string;
+    if (input.accessExpiresAt && input.accessExpiresAt.trim()) {
+      resolvedExpiresAt = this.normalizeExpiryTimestamp(input.accessExpiresAt);
+    } else if (
+      typeof input.accessDurationValue === 'number' &&
+      Number.isFinite(input.accessDurationValue) &&
+      input.accessDurationValue > 0 &&
+      input.accessDurationUnit
+    ) {
+      resolvedExpiresAt = computeAccessExpiryIso(
+        input.accessDurationValue,
+        input.accessDurationUnit,
+        new Date(accessStartsAt)
+      );
+    } else if (input.renewalDate && input.renewalDate.trim()) {
+      resolvedExpiresAt = this.normalizeExpiryTimestamp(input.renewalDate);
+    } else {
+      const defaultRenewal = new Date(accessStartsAt);
+      if (input.subscriptionCycle === 'Monthly') {
+        defaultRenewal.setMonth(defaultRenewal.getMonth() + 1);
+      } else {
+        defaultRenewal.setFullYear(defaultRenewal.getFullYear() + 1);
+      }
+      resolvedExpiresAt = defaultRenewal.toISOString();
+    }
+    const autoFreezeOnExpiry = input.autoFreezeOnExpiry !== false;
     const resolvedCurrency: CurrencyCode = input.currency || DEFAULT_CURRENCY;
     const resolvedLeadEmail = input.leadTeacherEmail.trim() || `admin@${resolvedDomain}`;
     const resolvedContactPhone = (input.contactPhone || input.leadTeacherPhone || '').trim() || '+254 700 000 000';
@@ -2577,7 +3152,11 @@ export class TenantStore {
       status: input.status || 'Active',
       learnerCap: resolvedCap,
       subscriptionCycle: input.subscriptionCycle || 'Annual',
-      renewalDate: (input.renewalDate || '').trim() || defaultRenewal.toISOString().slice(0, 10),
+      renewalDate: resolvedExpiresAt.slice(0, 10),
+      accessStartsAt,
+      accessExpiresAt: resolvedExpiresAt,
+      autoFreezeOnExpiry,
+      paymentHistory: [],
       location: input.location.trim() || 'Nairobi, KE',
       contactEmail: (input.contactEmail || '').trim() || resolvedLeadEmail,
       contactPhone: resolvedContactPhone,
@@ -2633,6 +3212,7 @@ export class TenantStore {
     };
 
     this.state.tenants.push(tenant);
+    this.enforceTenantAccessExpiry(tenant);
 
     const nowIso = new Date().toISOString();
     const yearId = `ay-${randomUUID().slice(0, 8)}`;
@@ -2899,6 +3479,52 @@ export class TenantStore {
     return tenant;
   }
 
+  updateTenantDetails(
+    tenantId: string,
+    patch: {
+      name?: string;
+      location?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      postalAddress?: string;
+    }
+  ): Tenant {
+    const tenant = this.requireTenant(tenantId);
+    if (patch.name !== undefined) {
+      const trimmedName = patch.name.trim();
+      if (trimmedName.length < 2) {
+        throw new ConflictError('School tenant name must be at least 2 characters.', 400);
+      }
+      const duplicate = this.state.tenants.find(
+        (t) => t.id !== tenantId && t.name.trim().toLowerCase() === trimmedName.toLowerCase()
+      );
+      if (duplicate) {
+        throw new ConflictError(`A school tenant named "${trimmedName}" already exists.`, 409);
+      }
+      tenant.name = trimmedName;
+      if (tenant.mpesaConfig) {
+        tenant.mpesaConfig.accountName = trimmedName;
+      }
+    }
+    if (patch.location !== undefined) {
+      const loc = patch.location.trim();
+      if (loc) tenant.location = loc;
+    }
+    if (patch.contactEmail !== undefined) {
+      tenant.contactEmail = patch.contactEmail.trim();
+    }
+    if (patch.contactPhone !== undefined) {
+      tenant.contactPhone = patch.contactPhone.trim();
+    }
+    if (patch.postalAddress !== undefined) {
+      tenant.postalAddress = patch.postalAddress.trim();
+    }
+
+    this.persist();
+    this.syncTenant(tenantId, 'tenant:updated');
+    return tenant;
+  }
+
   deleteTenant(tenantId: string): { deleted: boolean; remainingTenants: Tenant[] } {
     const tenant = this.requireTenant(tenantId);
     if (this.state.tenants.length <= 1) {
@@ -3028,6 +3654,7 @@ export class TenantStore {
   }
 
   getPublicSchoolDirectory(): PublicSchoolDirectoryItem[] {
+    this.enforceAllTenantsAccessExpiry();
     return this.state.tenants.map((t) => ({
       id: t.id,
       name: t.name,
@@ -3189,10 +3816,18 @@ export class TenantStore {
       }
     }
 
+    this.enforceTenantAccessExpiry(tenant);
     if (tenant.status === 'Suspended') {
       throw new ConflictError(
-        `${tenant.name} workspace is currently suspended. Contact platform administration.`,
-        403
+        tenant.suspensionReason ||
+          `${tenant.name} workspace is currently suspended. Contact platform administration.`,
+        403,
+        'TENANT_SUSPENDED',
+        {
+          suspensionReason: tenant.suspensionReason,
+          accessExpiresAt: tenant.accessExpiresAt,
+          tenantName: tenant.name,
+        }
       );
     }
 
@@ -3262,7 +3897,7 @@ export class TenantStore {
     academicYear?: string;
     currentTerm?: string;
     currency?: CurrencyCode;
-    plan?: 'Enterprise' | 'Growth';
+    plan?: TenantPlan;
     fullName: string;
     email: string;
     password: string;
@@ -3334,7 +3969,7 @@ export class TenantStore {
       academicYear: (input.academicYear || '').trim() || '2026–2027',
       currentTerm: (input.currentTerm || '').trim() || 'Term 1',
       currency: input.currency === 'USD' ? 'USD' : 'KES',
-      plan: input.plan === 'Growth' ? 'Growth' : 'Enterprise',
+      plan: normalizeTenantPlan(input.plan || 'Premium'),
       status: 'Active',
       location: (input.location || '').trim() || 'Nairobi, KE',
       branding: input.branding,
@@ -3448,7 +4083,7 @@ export class TenantStore {
 
     let tenant: Tenant | undefined;
     let emailDomain: string | undefined;
-    if (stored.tenantId !== 'platform') {
+    if (stored.tenantId !== 'platform' && stored.tenantId !== 'group') {
       tenant = this.state.tenants.find((t) => t.id === stored.tenantId);
       if (tenant) {
         emailDomain = this.resolveTenantEmailDomain(tenant);
@@ -3475,7 +4110,7 @@ export class TenantStore {
 
   private resolveAccountRecoveryPhone(user: StoredTenantUser): string {
     if (user.phone && user.phone.trim()) return user.phone.trim();
-    if (user.tenantId !== 'platform') {
+    if (user.tenantId !== 'platform' && user.tenantId !== 'group') {
       const tenant = this.state.tenants.find((t) => t.id === user.tenantId);
       if (tenant) {
         const matchedTeacher = tenant.teachers.find(
@@ -4257,15 +4892,23 @@ export class TenantStore {
 
     let tenant: Tenant | undefined;
     let emailDomain: string | undefined;
-    if (stored.tenantId !== 'platform') {
+    if (stored.tenantId !== 'platform' && stored.tenantId !== 'group') {
       tenant = this.state.tenants.find((t) => t.id === stored.tenantId);
       if (!tenant) {
         throw new ConflictError('Associated school tenant no longer exists.', 404);
       }
+      this.enforceTenantAccessExpiry(tenant);
       if (tenant.status === 'Suspended') {
         throw new ConflictError(
-          `${tenant.name} workspace is currently suspended. Contact platform administration.`,
-          403
+          tenant.suspensionReason ||
+            `${tenant.name} workspace is currently suspended. Contact platform administration.`,
+          403,
+          'TENANT_SUSPENDED',
+          {
+            suspensionReason: tenant.suspensionReason,
+            accessExpiresAt: tenant.accessExpiresAt,
+            tenantName: tenant.name,
+          }
         );
       }
       emailDomain = this.resolveTenantEmailDomain(tenant);
@@ -9829,10 +10472,18 @@ export class TenantStore {
       };
     }
 
+    this.enforceTenantAccessExpiry(matchedTenant);
     if (matchedTenant.status === 'Suspended') {
       throw new ConflictError(
-        `School account "${matchedTenant.name}" is currently suspended. Payment cannot be settled.`,
-        403
+        matchedTenant.suspensionReason ||
+          `School account "${matchedTenant.name}" is currently suspended. Payment cannot be settled.`,
+        403,
+        'TENANT_SUSPENDED',
+        {
+          suspensionReason: matchedTenant.suspensionReason,
+          accessExpiresAt: matchedTenant.accessExpiresAt,
+          tenantName: matchedTenant.name,
+        }
       );
     }
     if (!matchedTenant.mpesaConfig?.enabled) {
@@ -15973,5 +16624,1076 @@ export class TenantStore {
     this.persist();
     this.syncTenant(tenantId, 'academics:lesson-note-deleted');
     return { deleted: true };
+  }
+
+  // =========================================================================
+  // School Groups Layer & Group Director Read-Only Analytics
+  // =========================================================================
+
+  private appendGroupAuditLog(entry: {
+    actor: Pick<TenantUser, 'id' | 'email' | 'role'>;
+    groupId: string;
+    groupName: string;
+    action: GroupAuditAction;
+    summary: string;
+  }): GroupAuditEntry {
+    if (!Array.isArray(this.state.groupAuditLogs)) {
+      this.state.groupAuditLogs = [];
+    }
+    const created: GroupAuditEntry = {
+      id: `grp-audit-${randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actorId: entry.actor.id,
+      actorEmail: entry.actor.email,
+      actorRole: entry.actor.role,
+      groupId: entry.groupId,
+      groupName: entry.groupName,
+      action: entry.action,
+      summary: entry.summary,
+    };
+    this.state.groupAuditLogs.unshift(created);
+    if (this.state.groupAuditLogs.length > 300) {
+      this.state.groupAuditLogs = this.state.groupAuditLogs.slice(0, 300);
+    }
+    return created;
+  }
+
+  private getActiveDirectorIdSet(): Set<string> {
+    const active = new Set<string>();
+    for (const u of this.state.users || []) {
+      if (u.role === 'Group Director' && u.status === 'Active') {
+        active.add(u.id);
+      }
+    }
+    return active;
+  }
+
+  private sanitizeGroupPricing(
+    raw?: Partial<SchoolGroupPricingConfig>,
+    fallback?: SchoolGroupPricingConfig
+  ): SchoolGroupPricingConfig {
+    const base = fallback || DEFAULT_SCHOOL_GROUP_PRICING;
+    const currency: CurrencyCode = raw?.currency === 'USD' ? 'USD' : raw?.currency === 'KES' ? 'KES' : base.currency;
+    const billingCycle: SubscriptionCycle =
+      raw?.billingCycle === 'Monthly'
+        ? 'Monthly'
+        : raw?.billingCycle === 'Annual'
+        ? 'Annual'
+        : base.billingCycle;
+    const paymentStatus: SchoolGroupPaymentStatus =
+      raw?.paymentStatus === 'Paid' || raw?.paymentStatus === 'Pending' || raw?.paymentStatus === 'Overdue'
+        ? raw.paymentStatus
+        : base.paymentStatus;
+    const baseFee =
+      raw?.baseFee !== undefined && Number.isFinite(Number(raw.baseFee))
+        ? Math.max(0, Math.round(Number(raw.baseFee)))
+        : base.baseFee;
+    const perSchoolFee =
+      raw?.perSchoolFee !== undefined && Number.isFinite(Number(raw.perSchoolFee))
+        ? Math.max(0, Math.round(Number(raw.perSchoolFee)))
+        : base.perSchoolFee;
+    const perViewerFee =
+      raw?.perViewerFee !== undefined && Number.isFinite(Number(raw.perViewerFee))
+        ? Math.max(0, Math.round(Number(raw.perViewerFee)))
+        : base.perViewerFee;
+    return {
+      currency,
+      billingCycle,
+      baseFee,
+      perSchoolFee,
+      perViewerFee,
+      paymentStatus,
+      lastBilledAt: raw?.lastBilledAt !== undefined ? raw.lastBilledAt || undefined : base.lastBilledAt,
+      nextBillingDate: raw?.nextBillingDate !== undefined ? raw.nextBillingDate || undefined : base.nextBillingDate,
+      notes: raw?.notes !== undefined ? String(raw.notes).trim() || undefined : base.notes,
+    };
+  }
+
+  private summarizeSchoolGroup(group: SchoolGroup): DevSchoolGroupSummary {
+    const activeDirectorIds = this.getActiveDirectorIdSet();
+    const tenantMap = new Map(this.state.tenants.map((t) => [t.id, t]));
+    const userMap = new Map(
+      (this.state.users || [])
+        .filter((u) => u.role === 'Group Director')
+        .map((u) => [u.id, this.toPublicUser(u)])
+    );
+
+    const validTenantIds = (group.tenantIds || []).filter((id) => tenantMap.has(id));
+    const validDirectorIds = (group.directorUserIds || []).filter((id) => userMap.has(id));
+    const normalizedGroup: SchoolGroup = {
+      ...group,
+      tenantIds: validTenantIds,
+      directorUserIds: validDirectorIds,
+    };
+
+    const schools = validTenantIds.map((tid) => {
+      const t = tenantMap.get(tid)!;
+      const activeLearners = this.state.students.filter(
+        (s) => s.tenantId === tid && !s.deleted && (s.status === 'Active' || s.status === 'On Leave')
+      ).length;
+      const plan = normalizeTenantPlan(t.plan);
+      const learnerCap =
+        typeof t.learnerCap === 'number' && t.learnerCap > 0
+          ? t.learnerCap
+          : DEFAULT_TIER_LEARNER_CAPS[plan];
+      return {
+        id: t.id,
+        name: t.name,
+        slug: t.slug,
+        location: t.location,
+        curriculum: t.curriculum,
+        status: t.status || 'Active',
+        plan,
+        activeLearners,
+        learnerCap,
+      };
+    });
+
+    const directors = validDirectorIds.map((uid) => userMap.get(uid)!);
+    const feeBreakdown = computeSchoolGroupFee(normalizedGroup, activeDirectorIds);
+    return {
+      group: normalizedGroup,
+      feeBreakdown,
+      schools,
+      directors,
+    };
+  }
+
+  listSchoolGroupsOverview(): DevSchoolGroupsOverview {
+    const groups = (this.state.schoolGroups || []).map((g) => this.summarizeSchoolGroup(g));
+    const allDirectors = (this.state.users || [])
+      .filter((u) => u.role === 'Group Director')
+      .map((u) => this.toPublicUser(u))
+      .sort((a, b) => a.fullName.localeCompare(b.fullName));
+    const availableTenants = this.state.tenants.map((t) => {
+      const activeLearners = this.state.students.filter(
+        (s) => s.tenantId === t.id && !s.deleted && (s.status === 'Active' || s.status === 'On Leave')
+      ).length;
+      const plan = normalizeTenantPlan(t.plan);
+      const learnerCap =
+        typeof t.learnerCap === 'number' && t.learnerCap > 0
+          ? t.learnerCap
+          : DEFAULT_TIER_LEARNER_CAPS[plan];
+      return {
+        id: t.id,
+        name: t.name,
+        slug: t.slug,
+        location: t.location,
+        curriculum: t.curriculum,
+        status: t.status || 'Active',
+        plan,
+        activeLearners,
+        learnerCap,
+      };
+    });
+    const auditLogs = (this.state.groupAuditLogs || []).slice(0, 150);
+    return {
+      groups,
+      allDirectors,
+      availableTenants,
+      auditLogs,
+    };
+  }
+
+  createSchoolGroup(
+    actor: TenantUser,
+    input: {
+      name: string;
+      description?: string;
+      headquarters?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      tenantIds?: string[];
+      directorUserIds?: string[];
+      pricing?: Partial<SchoolGroupPricingConfig>;
+      status?: SchoolGroupStatus;
+    }
+  ): { summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry } {
+    const name = String(input.name || '').trim();
+    if (name.length < 2) {
+      throw new ConflictError('School Group name must be at least 2 characters.', 400);
+    }
+    if (!Array.isArray(this.state.schoolGroups)) {
+      this.state.schoolGroups = [];
+    }
+    if (this.state.schoolGroups.some((g) => g.name.trim().toLowerCase() === name.toLowerCase())) {
+      throw new ConflictError(`A School Group named "${name}" already exists.`, 409);
+    }
+
+    const tenantIdSet = new Set(this.state.tenants.map((t) => t.id));
+    const requestedTenantIds = Array.isArray(input.tenantIds)
+      ? Array.from(new Set(input.tenantIds.map((id) => String(id).trim()).filter(Boolean)))
+      : [];
+    for (const tid of requestedTenantIds) {
+      if (!tenantIdSet.has(tid)) {
+        throw new ConflictError(`Selected school tenant "${tid}" does not exist.`, 404);
+      }
+    }
+
+    const directorIdSet = new Set(
+      (this.state.users || []).filter((u) => u.role === 'Group Director').map((u) => u.id)
+    );
+    const requestedDirectorIds = Array.isArray(input.directorUserIds)
+      ? Array.from(new Set(input.directorUserIds.map((id) => String(id).trim()).filter(Boolean)))
+      : [];
+    for (const did of requestedDirectorIds) {
+      if (!directorIdSet.has(did)) {
+        throw new ConflictError(`Group Director account "${did}" was not found.`, 404);
+      }
+    }
+
+    const now = new Date().toISOString();
+    const status: SchoolGroupStatus = input.status === 'Suspended' ? 'Suspended' : 'Active';
+    const pricing = this.sanitizeGroupPricing(input.pricing, DEFAULT_SCHOOL_GROUP_PRICING);
+
+    const group: SchoolGroup = {
+      id: `grp-${randomUUID().slice(0, 8)}`,
+      name,
+      description: String(input.description || '').trim() || undefined,
+      headquarters: String(input.headquarters || '').trim() || undefined,
+      contactEmail: String(input.contactEmail || '').trim().toLowerCase() || undefined,
+      contactPhone: String(input.contactPhone || '').trim() || undefined,
+      tenantIds: requestedTenantIds,
+      directorUserIds: requestedDirectorIds,
+      pricing,
+      status,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.state.schoolGroups.push(group);
+
+    const summary = this.summarizeSchoolGroup(group);
+    const auditEntry = this.appendGroupAuditLog({
+      actor,
+      groupId: group.id,
+      groupName: group.name,
+      action: 'GROUP_CREATED',
+      summary: `Created School Group "${group.name}" (${summary.schools.length} school(s), ${summary.directors.length} director viewer(s), fee ${summary.feeBreakdown.currency} ${summary.feeBreakdown.totalFee.toLocaleString()}/${summary.feeBreakdown.billingCycle}).`,
+    });
+    this.persist();
+    return { summary, auditEntry };
+  }
+
+  updateSchoolGroup(
+    actor: TenantUser,
+    groupId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      headquarters?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      status?: SchoolGroupStatus;
+      pricing?: Partial<SchoolGroupPricingConfig>;
+    }
+  ): { summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry } {
+    const groups = this.state.schoolGroups || [];
+    const idx = groups.findIndex((g) => g.id === groupId);
+    if (idx === -1) {
+      throw new ConflictError(`School Group "${groupId}" was not found.`, 404);
+    }
+    const existing = groups[idx];
+    const previousName = existing.name;
+    const previousStatus = existing.status;
+
+    let nextName = existing.name;
+    if (patch.name !== undefined) {
+      const cleaned = String(patch.name).trim();
+      if (cleaned.length < 2) {
+        throw new ConflictError('School Group name must be at least 2 characters.', 400);
+      }
+      const conflict = groups.find(
+        (g) => g.id !== groupId && g.name.trim().toLowerCase() === cleaned.toLowerCase()
+      );
+      if (conflict) {
+        throw new ConflictError(`Another School Group is already named "${cleaned}".`, 409);
+      }
+      nextName = cleaned;
+    }
+
+    const nextStatus: SchoolGroupStatus =
+      patch.status === 'Suspended' ? 'Suspended' : patch.status === 'Active' ? 'Active' : existing.status;
+    const nextPricing = patch.pricing
+      ? this.sanitizeGroupPricing(patch.pricing, existing.pricing)
+      : existing.pricing;
+
+    const updated: SchoolGroup = {
+      ...existing,
+      name: nextName,
+      description:
+        patch.description !== undefined ? String(patch.description).trim() || undefined : existing.description,
+      headquarters:
+        patch.headquarters !== undefined ? String(patch.headquarters).trim() || undefined : existing.headquarters,
+      contactEmail:
+        patch.contactEmail !== undefined
+          ? String(patch.contactEmail).trim().toLowerCase() || undefined
+          : existing.contactEmail,
+      contactPhone:
+        patch.contactPhone !== undefined ? String(patch.contactPhone).trim() || undefined : existing.contactPhone,
+      status: nextStatus,
+      pricing: nextPricing,
+      updatedAt: new Date().toISOString(),
+    };
+    groups[idx] = updated;
+    const summary = this.summarizeSchoolGroup(updated);
+
+    const changes: string[] = [];
+    let action: GroupAuditAction = 'GROUP_UPDATED';
+    if (previousName !== updated.name) {
+      changes.push(`renamed "${previousName}" -> "${updated.name}"`);
+    }
+    if (previousStatus !== updated.status) {
+      action = 'GROUP_STATUS_CHANGED';
+      changes.push(`status ${previousStatus} -> ${updated.status}`);
+    }
+    if (patch.pricing) {
+      if (changes.length === 0) action = 'GROUP_BILLING_UPDATED';
+      changes.push(
+        `fee ${summary.feeBreakdown.currency} ${summary.feeBreakdown.totalFee.toLocaleString()}/${summary.feeBreakdown.billingCycle} (${summary.feeBreakdown.schoolCount} schools × ${summary.feeBreakdown.perSchoolFee.toLocaleString()} + ${summary.feeBreakdown.billableViewerCount} viewers × ${summary.feeBreakdown.perViewerFee.toLocaleString()}, billing ${summary.feeBreakdown.paymentStatus})`
+      );
+    }
+    const summaryText =
+      changes.length > 0
+        ? `Updated "${updated.name}": ${changes.join('; ')}.`
+        : `Updated metadata for School Group "${updated.name}".`;
+
+    const auditEntry = this.appendGroupAuditLog({
+      actor,
+      groupId: updated.id,
+      groupName: updated.name,
+      action,
+      summary: summaryText,
+    });
+    this.persist();
+    return { summary, auditEntry };
+  }
+
+  setSchoolGroupTenants(
+    actor: TenantUser,
+    groupId: string,
+    tenantIds: string[]
+  ): { summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry } {
+    const groups = this.state.schoolGroups || [];
+    const idx = groups.findIndex((g) => g.id === groupId);
+    if (idx === -1) {
+      throw new ConflictError(`School Group "${groupId}" was not found.`, 404);
+    }
+    const existing = groups[idx];
+    const tenantMap = new Map(this.state.tenants.map((t) => [t.id, t]));
+    const nextTenantIds = Array.from(
+      new Set((tenantIds || []).map((id) => String(id).trim()).filter(Boolean))
+    );
+    for (const tid of nextTenantIds) {
+      if (!tenantMap.has(tid)) {
+        throw new ConflictError(`School tenant "${tid}" does not exist.`, 404);
+      }
+    }
+
+    const prevSet = new Set(existing.tenantIds || []);
+    const nextSet = new Set(nextTenantIds);
+    const added = nextTenantIds.filter((id) => !prevSet.has(id)).map((id) => tenantMap.get(id)!.name);
+    const removed = (existing.tenantIds || [])
+      .filter((id) => !nextSet.has(id))
+      .map((id) => tenantMap.get(id)?.name || id);
+
+    const updated: SchoolGroup = {
+      ...existing,
+      tenantIds: nextTenantIds,
+      updatedAt: new Date().toISOString(),
+    };
+    groups[idx] = updated;
+    const summary = this.summarizeSchoolGroup(updated);
+
+    const parts: string[] = [];
+    if (added.length > 0) parts.push(`added [${added.join(', ')}]`);
+    if (removed.length > 0) parts.push(`removed [${removed.join(', ')}]`);
+    if (parts.length === 0) parts.push('confirmed unchanged membership');
+
+    const auditEntry = this.appendGroupAuditLog({
+      actor,
+      groupId: updated.id,
+      groupName: updated.name,
+      action: 'GROUP_SCHOOLS_UPDATED',
+      summary: `Updated school assignments for "${updated.name}" (${parts.join('; ')}). Now ${summary.schools.length} school(s); recalculated group fee: ${summary.feeBreakdown.currency} ${summary.feeBreakdown.totalFee.toLocaleString()}/${summary.feeBreakdown.billingCycle}.`,
+    });
+    this.persist();
+    return { summary, auditEntry };
+  }
+
+  async inviteGroupDirector(
+    actor: TenantUser,
+    groupId: string,
+    input: {
+      fullName: string;
+      email: string;
+      phone?: string;
+      password?: string;
+      requirePasswordChange?: boolean;
+    }
+  ): Promise<{
+    director: TenantUser;
+    oneTimePassword: string;
+    summary: DevSchoolGroupSummary;
+    auditEntry: GroupAuditEntry;
+  }> {
+    const groups = this.state.schoolGroups || [];
+    const idx = groups.findIndex((g) => g.id === groupId);
+    if (idx === -1) {
+      throw new ConflictError(`School Group "${groupId}" was not found.`, 404);
+    }
+    const group = groups[idx];
+
+    const fullName = String(input.fullName || '').trim();
+    const email = String(input.email || '').trim().toLowerCase();
+    const phone = String(input.phone || '').trim();
+    if (fullName.length < 2) {
+      throw new ConflictError('Group Director full name must be at least 2 characters.', 400);
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new ConflictError('Provide a valid email address for the Group Director.', 400);
+    }
+    if ((this.state.users || []).some((u) => u.email.toLowerCase() === email)) {
+      throw new ConflictError(`An account with email "${email}" already exists.`, 409);
+    }
+
+    const customPw = typeof input.password === 'string' ? input.password.trim() : '';
+    if (customPw) {
+      this.assertStrongPassword(customPw);
+    }
+    const oneTimePassword = customPw || generateOneTimePassword();
+    const mustChangePassword = customPw ? input.requirePasswordChange === true : true;
+    const now = new Date().toISOString();
+
+    const created: StoredTenantUser = {
+      id: `usr-grp-${randomUUID().slice(0, 8)}`,
+      tenantId: 'group',
+      fullName,
+      email,
+      phone: phone || undefined,
+      role: 'Group Director',
+      status: 'Active',
+      mustChangePassword,
+      tokenVersion: 0,
+      allowedModules: [...DEFAULT_ROLE_MODULES['Group Director']],
+      moduleAccess: { ...DEFAULT_ROLE_MODULE_ACCESS['Group Director'] },
+      passwordHash: await hashPassword(oneTimePassword),
+      createdAt: now,
+    };
+
+    if (!Array.isArray(this.state.users)) {
+      this.state.users = [];
+    }
+    this.state.users.push(created);
+
+    const nextDirectorIds = Array.from(new Set([...(group.directorUserIds || []), created.id]));
+    const updatedGroup: SchoolGroup = {
+      ...group,
+      directorUserIds: nextDirectorIds,
+      updatedAt: now,
+    };
+    groups[idx] = updatedGroup;
+
+    const summary = this.summarizeSchoolGroup(updatedGroup);
+    const auditEntry = this.appendGroupAuditLog({
+      actor,
+      groupId: updatedGroup.id,
+      groupName: updatedGroup.name,
+      action: 'DIRECTOR_INVITED',
+      summary: `Invited Group Director ${fullName} (${email}) to "${updatedGroup.name}" (${mustChangePassword ? '1-time password issued' : 'custom initial password set'}). Active viewers: ${summary.feeBreakdown.billableViewerCount}; recalculated fee: ${summary.feeBreakdown.currency} ${summary.feeBreakdown.totalFee.toLocaleString()}/${summary.feeBreakdown.billingCycle}.`,
+    });
+    this.persist();
+    return {
+      director: this.toPublicUser(created),
+      oneTimePassword,
+      summary,
+      auditEntry,
+    };
+  }
+
+  setSchoolGroupDirectors(
+    actor: TenantUser,
+    groupId: string,
+    directorUserIds: string[]
+  ): { summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry } {
+    const groups = this.state.schoolGroups || [];
+    const idx = groups.findIndex((g) => g.id === groupId);
+    if (idx === -1) {
+      throw new ConflictError(`School Group "${groupId}" was not found.`, 404);
+    }
+    const existing = groups[idx];
+    const directorMap = new Map(
+      (this.state.users || [])
+        .filter((u) => u.role === 'Group Director')
+        .map((u) => [u.id, u])
+    );
+
+    const nextDirectorIds = Array.from(
+      new Set((directorUserIds || []).map((id) => String(id).trim()).filter(Boolean))
+    );
+    for (const did of nextDirectorIds) {
+      if (!directorMap.has(did)) {
+        throw new ConflictError(`Group Director account "${did}" was not found.`, 404);
+      }
+    }
+
+    const prevSet = new Set(existing.directorUserIds || []);
+    const nextSet = new Set(nextDirectorIds);
+    const added = nextDirectorIds
+      .filter((id) => !prevSet.has(id))
+      .map((id) => `${directorMap.get(id)!.fullName} (${directorMap.get(id)!.email})`);
+    const removed = (existing.directorUserIds || [])
+      .filter((id) => !nextSet.has(id))
+      .map((id) => {
+        const u = directorMap.get(id);
+        return u ? `${u.fullName} (${u.email})` : id;
+      });
+
+    const updated: SchoolGroup = {
+      ...existing,
+      directorUserIds: nextDirectorIds,
+      updatedAt: new Date().toISOString(),
+    };
+    groups[idx] = updated;
+    const summary = this.summarizeSchoolGroup(updated);
+
+    const action: GroupAuditAction =
+      removed.length > 0 && added.length === 0 ? 'DIRECTOR_REMOVED' : 'DIRECTOR_ASSIGNED';
+    const parts: string[] = [];
+    if (added.length > 0) parts.push(`assigned [${added.join(', ')}]`);
+    if (removed.length > 0) parts.push(`revoked [${removed.join(', ')}]`);
+    if (parts.length === 0) parts.push('confirmed unchanged director roster');
+
+    const auditEntry = this.appendGroupAuditLog({
+      actor,
+      groupId: updated.id,
+      groupName: updated.name,
+      action,
+      summary: `Updated Group Directors for "${updated.name}" (${parts.join('; ')}). Active viewers: ${summary.feeBreakdown.billableViewerCount}; group fee: ${summary.feeBreakdown.currency} ${summary.feeBreakdown.totalFee.toLocaleString()}/${summary.feeBreakdown.billingCycle}.`,
+    });
+    this.persist();
+    return { summary, auditEntry };
+  }
+
+  updateGroupDirectorStatus(
+    actor: TenantUser,
+    userId: string,
+    status: 'Active' | 'Disabled'
+  ): { director: TenantUser; auditEntry: GroupAuditEntry } {
+    if (status !== 'Active' && status !== 'Disabled') {
+      throw new ConflictError('Status must be Active or Disabled.', 400);
+    }
+    const stored = (this.state.users || []).find(
+      (u) => u.id === userId && u.role === 'Group Director'
+    );
+    if (!stored) {
+      throw new ConflictError('Group Director account not found.', 404);
+    }
+    const prev = stored.status;
+    stored.status = status;
+    if (status === 'Disabled') {
+      stored.tokenVersion = (stored.tokenVersion ?? 0) + 1;
+    }
+
+    const assignedGroups = (this.state.schoolGroups || []).filter((g) =>
+      (g.directorUserIds || []).includes(stored.id)
+    );
+    const primaryGroup = assignedGroups[0];
+    const auditEntry = this.appendGroupAuditLog({
+      actor,
+      groupId: primaryGroup?.id || 'platform-groups',
+      groupName:
+        assignedGroups.length > 0
+          ? assignedGroups.map((g) => g.name).join(', ')
+          : 'Unassigned Group Directors',
+      action: 'DIRECTOR_STATUS_CHANGED',
+      summary: `Changed Group Director access for ${stored.fullName} (${stored.email}) from ${prev} -> ${status}.`,
+    });
+    this.persist();
+    return { director: this.toPublicUser(stored), auditEntry };
+  }
+
+  async resetGroupDirectorPassword(
+    actor: TenantUser,
+    userId: string,
+    payload: { newPassword?: string; requirePasswordChange?: boolean } = {}
+  ): Promise<{ director: TenantUser; oneTimePassword: string; auditEntry: GroupAuditEntry }> {
+    const stored = (this.state.users || []).find(
+      (u) => u.id === userId && u.role === 'Group Director'
+    );
+    if (!stored) {
+      throw new ConflictError('Group Director account not found.', 404);
+    }
+    const customPw = typeof payload.newPassword === 'string' ? payload.newPassword.trim() : '';
+    if (customPw) {
+      this.assertStrongPassword(customPw);
+    }
+    const oneTimePassword = customPw || generateOneTimePassword();
+    const requireChange = customPw ? payload.requirePasswordChange === true : true;
+    stored.passwordHash = await hashPassword(oneTimePassword);
+    stored.mustChangePassword = requireChange;
+    stored.tokenVersion = (stored.tokenVersion ?? 0) + 1;
+
+    const assignedGroups = (this.state.schoolGroups || []).filter((g) =>
+      (g.directorUserIds || []).includes(stored.id)
+    );
+    const auditEntry = this.appendGroupAuditLog({
+      actor,
+      groupId: assignedGroups[0]?.id || 'platform-groups',
+      groupName:
+        assignedGroups.length > 0
+          ? assignedGroups.map((g) => g.name).join(', ')
+          : 'Group Director Roster',
+      action: 'DIRECTOR_PASSWORD_RESET',
+      summary: `Reset password for Group Director ${stored.fullName} (${stored.email}; ${requireChange ? '1-time rotation enforced' : 'custom password set'}).`,
+    });
+    this.persist();
+    return {
+      director: this.toPublicUser(stored),
+      oneTimePassword,
+      auditEntry,
+    };
+  }
+
+  getGroupDirectorAnalytics(userId: string, requestedGroupId?: string): GroupDirectorAnalyticsPayload {
+    const directorStored = (this.state.users || []).find(
+      (u) => u.id === userId && u.role === 'Group Director'
+    );
+    if (!directorStored || directorStored.status !== 'Active') {
+      throw new ConflictError('Group Director account is disabled or not found.', 403);
+    }
+
+    const activeDirectorIds = this.getActiveDirectorIdSet();
+    const assignedGroupsAll = (this.state.schoolGroups || []).filter((g) =>
+      (g.directorUserIds || []).includes(directorStored.id)
+    );
+
+    if (requestedGroupId) {
+      const targetGroup = (this.state.schoolGroups || []).find((g) => g.id === requestedGroupId);
+      if (!targetGroup || !(targetGroup.directorUserIds || []).includes(directorStored.id)) {
+        throw new ConflictError(
+          'Forbidden: You do not have permission to view analytics for that School Group.',
+          403
+        );
+      }
+      if (targetGroup.status === 'Suspended') {
+        throw new ConflictError(
+          `School Group "${targetGroup.name}" access is currently suspended by platform administration.`,
+          403,
+          'GROUP_SUSPENDED'
+        );
+      }
+    }
+
+    const activeGroups = assignedGroupsAll.filter((g) => g.status === 'Active');
+    if (assignedGroupsAll.length > 0 && activeGroups.length === 0) {
+      throw new ConflictError(
+        `Access to your assigned School Group(s) is currently suspended by platform administration.`,
+        403,
+        'GROUP_SUSPENDED'
+      );
+    }
+
+    const toDescriptor = (g: SchoolGroup): GroupDirectorGroupDescriptor => {
+      const feeBreakdown = computeSchoolGroupFee(g, activeDirectorIds);
+      return {
+        id: g.id,
+        name: g.name,
+        description: g.description,
+        headquarters: g.headquarters,
+        contactEmail: g.contactEmail,
+        contactPhone: g.contactPhone,
+        status: g.status,
+        schoolCount: feeBreakdown.schoolCount,
+        activeViewerCount: feeBreakdown.activeViewerCount,
+        feeBreakdown,
+        updatedAt: g.updatedAt,
+      };
+    };
+
+    const assignedDescriptors = activeGroups.map(toDescriptor);
+    const selectedRaw = requestedGroupId
+      ? activeGroups.find((g) => g.id === requestedGroupId) || null
+      : activeGroups[0] || null;
+
+    if (!selectedRaw) {
+      return {
+        generatedAt: new Date().toISOString(),
+        readOnly: true,
+        director: {
+          id: directorStored.id,
+          fullName: directorStored.fullName,
+          email: directorStored.email,
+          role: directorStored.role,
+          status: directorStored.status,
+          lastLoginAt: directorStored.lastLoginAt,
+        },
+        assignedGroups: [],
+        selectedGroup: null,
+        consolidated: null,
+        schools: [],
+      };
+    }
+
+    const tenantMap = new Map(this.state.tenants.map((t) => [t.id, t]));
+    const scopedTenants = (selectedRaw.tenantIds || [])
+      .map((tid) => tenantMap.get(tid))
+      .filter((t): t is Tenant => Boolean(t));
+
+    // Aggregate per-school read-only analytics strictly scoped to selectedRaw.tenantIds
+    const consolidatedSubjects = new Map<string, { sumPct: number; count: number }>();
+    const consolidatedMastery = { EE: 0, ME: 0, AE: 0, BE: 0 };
+
+    let totalActiveLearners = 0;
+    let totalStudents = 0;
+    let totalLearnerCap = 0;
+    let totalTeachers = 0;
+    let totalNonTeachingStaff = 0;
+    let totalAdmissionsPending = 0;
+    let totalAdmissionsEnrolled = 0;
+
+    let studentAttTotal = 0;
+    let studentAttPresentOrLate = 0;
+    let staffAttTotal = 0;
+    let staffAttPresentOrLate = 0;
+
+    let totalExamCycles = 0;
+    let publishedExamCycles = 0;
+    let totalExamResults = 0;
+    let examPctSum = 0;
+    let examPctCount = 0;
+
+    let totalBilled = 0;
+    let totalCollected = 0;
+    let totalOutstanding = 0;
+    let totalWaivers = 0;
+    let totalCreditNotes = 0;
+    let totalExpenses = 0;
+
+    let activeSchools = 0;
+    let trialSchools = 0;
+    let suspendedSchools = 0;
+
+    const schools: GroupSchoolAnalyticsRow[] = scopedTenants.map((tenant) => {
+      const tid = tenant.id;
+      const status: TenantStatus = tenant.status || 'Active';
+      if (status === 'Suspended') suspendedSchools += 1;
+      else if (status === 'Trial') trialSchools += 1;
+      else activeSchools += 1;
+
+      const plan = normalizeTenantPlan(tenant.plan);
+      const learnerCap =
+        typeof tenant.learnerCap === 'number' && tenant.learnerCap > 0
+          ? tenant.learnerCap
+          : DEFAULT_TIER_LEARNER_CAPS[plan];
+
+      const tenantStudents = this.state.students.filter((s) => s.tenantId === tid && !s.deleted);
+      const activeList = tenantStudents.filter(
+        (s) => s.status === 'Active' || s.status === 'On Leave'
+      );
+      const maleCount = activeList.filter((s) => s.gender === 'Male').length;
+      const femaleCount = activeList.filter((s) => s.gender === 'Female').length;
+      const utilizationPct =
+        learnerCap > 0 ? Math.min(999, Math.round((activeList.length / learnerCap) * 1000) / 10) : 0;
+
+      const gradeCounts = new Map<string, number>();
+      for (const s of activeList) {
+        gradeCounts.set(s.grade, (gradeCounts.get(s.grade) || 0) + 1);
+      }
+      const gradeBreakdown: Array<{ grade: string; count: number }> = KENYAN_CBC_GRADES.filter(
+        (g) => gradeCounts.has(g)
+      ).map((grade) => ({
+        grade: String(grade),
+        count: gradeCounts.get(grade) || 0,
+      }));
+      for (const [g, count] of gradeCounts.entries()) {
+        if (!KENYAN_CBC_GRADES.includes(g as (typeof KENYAN_CBC_GRADES)[number])) {
+          gradeBreakdown.push({ grade: g, count });
+        }
+      }
+
+      const tenantAdmissions = this.state.admissions.filter((a) => a.tenantId === tid);
+      const admissionsEnrolled = tenantAdmissions.filter((a) => a.stage === 'Enrolled').length;
+      const admissionsPending = tenantAdmissions.length - admissionsEnrolled;
+
+      const timetableSlotsCount = this.state.timetable.filter((sl) => sl.tenantId === tid).length;
+
+      // Student Attendance
+      const tenantAtt = this.state.attendance.filter((a) => a.tenantId === tid);
+      let stuPresent = 0;
+      let stuLate = 0;
+      let stuAbsent = 0;
+      for (const rec of tenantAtt) {
+        if (rec.status === 'Present') stuPresent += 1;
+        else if (rec.status === 'Late') stuLate += 1;
+        else stuAbsent += 1;
+      }
+      const studentAttendanceRatePct =
+        tenantAtt.length > 0
+          ? Math.round(((stuPresent + stuLate) / tenantAtt.length) * 1000) / 10
+          : 0;
+
+      // Staff Attendance
+      const tenantStaffAtt = (this.state.staffAttendance || []).filter((a) => a.tenantId === tid);
+      let stfPresent = 0;
+      let stfLate = 0;
+      let stfAbsent = 0;
+      for (const rec of tenantStaffAtt) {
+        if (rec.status === 'Present') stfPresent += 1;
+        else if (rec.status === 'Late') stfLate += 1;
+        else stfAbsent += 1;
+      }
+      const staffAttendanceRatePct =
+        tenantStaffAtt.length > 0
+          ? Math.round(((stfPresent + stfLate) / tenantStaffAtt.length) * 1000) / 10
+          : 0;
+
+      // Academics & Exams
+      const tenantCycles = this.state.examCycles.filter((c) => c.tenantId === tid);
+      const publishedCycles = tenantCycles.filter((c) => c.status === 'Published');
+      const publishedCycleIds = new Set(publishedCycles.map((c) => c.id));
+      const allResults = this.state.examResults.filter((r) => r.tenantId === tid);
+      const scopedResults =
+        publishedCycleIds.size > 0
+          ? allResults.filter((r) => publishedCycleIds.has(r.examCycleId))
+          : allResults;
+      const resultsForStats = scopedResults.length > 0 ? scopedResults : allResults;
+
+      const mastery = { EE: 0, ME: 0, AE: 0, BE: 0 };
+      const subjectAgg = new Map<string, { sumPct: number; count: number }>();
+      const gradeAgg = new Map<string, { sumPct: number; count: number }>();
+      let schoolScoreSum = 0;
+      let schoolScoreCount = 0;
+
+      for (const res of resultsForStats) {
+        const max = res.maxScore > 0 ? res.maxScore : 100;
+        const pct = Math.max(0, Math.min(100, (res.score / max) * 100));
+        schoolScoreSum += pct;
+        schoolScoreCount += 1;
+        examPctSum += pct;
+        examPctCount += 1;
+
+        const gradeInfo = computeAssessmentGrade(pct, res.grade);
+        const prefix = gradeInfo.letterGrade.slice(0, 2);
+        const topLevel: keyof typeof mastery =
+          prefix === 'EE' || prefix === 'ME' || prefix === 'AE' || prefix === 'BE'
+            ? prefix
+            : pct >= 75
+            ? 'EE'
+            : pct >= 55
+            ? 'ME'
+            : pct >= 40
+            ? 'AE'
+            : 'BE';
+        mastery[topLevel] += 1;
+        consolidatedMastery[topLevel] += 1;
+
+        const subCur = subjectAgg.get(res.subject) || { sumPct: 0, count: 0 };
+        subCur.sumPct += pct;
+        subCur.count += 1;
+        subjectAgg.set(res.subject, subCur);
+
+        const cSub = consolidatedSubjects.get(res.subject) || { sumPct: 0, count: 0 };
+        cSub.sumPct += pct;
+        cSub.count += 1;
+        consolidatedSubjects.set(res.subject, cSub);
+
+        const grCur = gradeAgg.get(res.grade) || { sumPct: 0, count: 0 };
+        grCur.sumPct += pct;
+        grCur.count += 1;
+        gradeAgg.set(res.grade, grCur);
+      }
+
+      const meanScorePct =
+        schoolScoreCount > 0 ? Math.round((schoolScoreSum / schoolScoreCount) * 10) / 10 : 0;
+
+      const subjectMeans = Array.from(subjectAgg.entries())
+        .map(([subject, val]) => ({
+          subject,
+          meanPct: Math.round((val.sumPct / val.count) * 10) / 10,
+          entries: val.count,
+        }))
+        .sort((a, b) => b.meanPct - a.meanPct)
+        .slice(0, 8);
+
+      const gradeMeans = Array.from(gradeAgg.entries())
+        .map(([grade, val]) => ({
+          grade,
+          meanPct: Math.round((val.sumPct / val.count) * 10) / 10,
+          entries: val.count,
+        }))
+        .sort((a, b) => b.meanPct - a.meanPct);
+
+      // Finance & Fees
+      const tenantInvoices = this.state.invoices.filter((i) => i.tenantId === tid);
+      const schoolBilled = tenantInvoices.reduce((s, i) => s + (i.totalAmount || 0), 0);
+      const schoolCollected = tenantInvoices.reduce((s, i) => s + (i.paidAmount || 0), 0);
+      const schoolOutstanding = tenantInvoices.reduce(
+        (s, i) => s + Math.max(0, (i.totalAmount || 0) - (i.paidAmount || 0)),
+        0
+      );
+      const schoolCollectionRate =
+        schoolBilled > 0 ? Math.round((schoolCollected / schoolBilled) * 1000) / 10 : 0;
+
+      const waiversTotal = (this.state.feeWaivers || [])
+        .filter((w) => w.tenantId === tid)
+        .reduce((s, w) => s + (w.discountAmount || 0), 0);
+      const creditNotesTotal = (this.state.creditNotes || [])
+        .filter((c) => c.tenantId === tid)
+        .reduce((s, c) => s + (c.amount || 0), 0);
+      const expensesTotal = this.state.expenses
+        .filter((e) => e.tenantId === tid && !e.voided)
+        .reduce((s, e) => s + (e.amount || 0), 0);
+
+      // Update consolidated accumulators
+      totalActiveLearners += activeList.length;
+      totalStudents += tenantStudents.length;
+      totalLearnerCap += learnerCap;
+      totalTeachers += tenant.teachers.length;
+      totalNonTeachingStaff += (tenant.nonTeachingStaff || []).length;
+      totalAdmissionsPending += admissionsPending;
+      totalAdmissionsEnrolled += admissionsEnrolled;
+
+      studentAttTotal += tenantAtt.length;
+      studentAttPresentOrLate += stuPresent + stuLate;
+      staffAttTotal += tenantStaffAtt.length;
+      staffAttPresentOrLate += stfPresent + stfLate;
+
+      totalExamCycles += tenantCycles.length;
+      publishedExamCycles += publishedCycles.length;
+      totalExamResults += allResults.length;
+
+      totalBilled += schoolBilled;
+      totalCollected += schoolCollected;
+      totalOutstanding += schoolOutstanding;
+      totalWaivers += waiversTotal;
+      totalCreditNotes += creditNotesTotal;
+      totalExpenses += expensesTotal;
+
+      return {
+        tenantId: tid,
+        name: tenant.name,
+        slug: tenant.slug,
+        location: tenant.location,
+        curriculum: tenant.curriculum,
+        academicYear: tenant.academicYear,
+        currentTerm: tenant.currentTerm,
+        status,
+        plan,
+        currency: tenant.currency,
+        accessExpiresAt: tenant.accessExpiresAt,
+        enrollment: {
+          activeLearners: activeList.length,
+          totalStudents: tenantStudents.length,
+          learnerCap,
+          utilizationPct,
+          maleCount,
+          femaleCount,
+          teachersCount: tenant.teachers.length,
+          nonTeachingCount: (tenant.nonTeachingStaff || []).length,
+          timetableSlotsCount,
+          admissionsTotal: tenantAdmissions.length,
+          admissionsPending,
+          admissionsEnrolled,
+          gradeBreakdown,
+        },
+        attendance: {
+          studentTotalRecords: tenantAtt.length,
+          studentPresent: stuPresent,
+          studentLate: stuLate,
+          studentAbsent: stuAbsent,
+          studentAttendanceRatePct,
+          staffTotalRecords: tenantStaffAtt.length,
+          staffPresent: stfPresent,
+          staffLate: stfLate,
+          staffAbsent: stfAbsent,
+          staffAttendanceRatePct,
+        },
+        performance: {
+          examCyclesCount: tenantCycles.length,
+          publishedCyclesCount: publishedCycles.length,
+          examResultsCount: allResults.length,
+          meanScorePct,
+          masteryDistribution: mastery,
+          subjectMeans,
+          gradeMeans,
+        },
+        finance: {
+          totalBilled: schoolBilled,
+          totalCollected: schoolCollected,
+          totalOutstanding: schoolOutstanding,
+          collectionRatePct: schoolCollectionRate,
+          waiversTotal,
+          creditNotesTotal,
+          expensesTotal,
+          netPosition: schoolCollected - expensesTotal,
+        },
+      };
+    });
+
+    const topSubjects = Array.from(consolidatedSubjects.entries())
+      .map(([subject, val]) => ({
+        subject,
+        meanPct: Math.round((val.sumPct / val.count) * 10) / 10,
+        entries: val.count,
+      }))
+      .sort((a, b) => b.meanPct - a.meanPct)
+      .slice(0, 8);
+
+    const consolidated: GroupConsolidatedAnalytics = {
+      schoolCount: schools.length,
+      activeSchools,
+      trialSchools,
+      suspendedSchools,
+      totalActiveLearners,
+      totalStudents,
+      totalLearnerCap,
+      utilizationPct:
+        totalLearnerCap > 0
+          ? Math.min(999, Math.round((totalActiveLearners / totalLearnerCap) * 1000) / 10)
+          : 0,
+      totalTeachers,
+      totalNonTeachingStaff,
+      totalAdmissionsPending,
+      totalAdmissionsEnrolled,
+      studentTotalRecords: studentAttTotal,
+      studentAttendanceRatePct:
+        studentAttTotal > 0 ? Math.round((studentAttPresentOrLate / studentAttTotal) * 1000) / 10 : 0,
+      staffTotalRecords: staffAttTotal,
+      staffAttendanceRatePct:
+        staffAttTotal > 0 ? Math.round((staffAttPresentOrLate / staffAttTotal) * 1000) / 10 : 0,
+      totalExamCycles,
+      publishedExamCycles,
+      totalExamResults,
+      meanScorePct: examPctCount > 0 ? Math.round((examPctSum / examPctCount) * 10) / 10 : 0,
+      masteryDistribution: consolidatedMastery,
+      topSubjects,
+      primaryCurrency: schools[0]?.currency || selectedRaw.pricing?.currency || 'KES',
+      totalBilled,
+      totalCollected,
+      totalOutstanding,
+      collectionRatePct:
+        totalBilled > 0 ? Math.round((totalCollected / totalBilled) * 1000) / 10 : 0,
+      totalWaivers,
+      totalCreditNotes,
+      totalExpenses,
+      netPosition: totalCollected - totalExpenses,
+    };
+
+    return {
+      generatedAt: new Date().toISOString(),
+      readOnly: true,
+      director: {
+        id: directorStored.id,
+        fullName: directorStored.fullName,
+        email: directorStored.email,
+        role: directorStored.role,
+        status: directorStored.status,
+        lastLoginAt: directorStored.lastLoginAt,
+      },
+      assignedGroups: assignedDescriptors,
+      selectedGroup: toDescriptor(selectedRaw),
+      consolidated,
+      schools,
+    };
   }
 }

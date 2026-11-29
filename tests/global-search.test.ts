@@ -8,6 +8,8 @@ import {
 } from '../src/lib/globalSearch';
 import { getEffectiveUserModules } from '../src/shared/types';
 
+const HORIZON_TENANT_ID = 'tenant-horizon-coast';
+
 describe('Universal System Search Catalog & Ranking', () => {
   beforeAll(async () => {
     await store.ensureInitialized();
@@ -17,25 +19,45 @@ describe('Universal System Search Catalog & Ranking', () => {
     await store.resetForTests({ empty: false, includeLargeTenants: true });
   });
 
-  it('indexes all St. Raphael system modules, learners, faculty, leave chits, academics, exams, and finance for Admin', () => {
-    const adminUser = store
-      .listUsersForTenant(ST_RAPHAEL_TENANT_ID)
-      .find((u) => u.email === 'juma.j@straphael.ac.ke');
-    expect(adminUser).toBeDefined();
+  it('indexes all system modules, learners, faculty, leave chits, academics, exams, and finance for Admin', () => {
+    const horizonAdmin = store
+      .listUsersForTenant(HORIZON_TENANT_ID)
+      .find((u) => u.email === 'amina.hassan@mombasahorizon.ac.ke');
+    expect(horizonAdmin).toBeDefined();
 
-    const ws = store.getWorkspace(ST_RAPHAEL_TENANT_ID, adminUser);
+    const ws = store.getWorkspace(HORIZON_TENANT_ID, horizonAdmin);
     const catalog = buildSystemSearchCatalog({
       workspace: ws,
-      currentRole: adminUser!.role,
-      effectiveModules: getEffectiveUserModules(adminUser),
+      currentRole: horizonAdmin!.role,
+      effectiveModules: getEffectiveUserModules(horizonAdmin),
       canAccessSuperAdmin: true,
       isPlatformSuperAdmin: false,
       darkMode: false,
     });
 
     // Leave chits with delegated duties searchable by reason or delegate name
-    const leaveHit = runSystemSearch(catalog, 'KNEC CBC Assessment', 'all');
+    const leaveHit = runSystemSearch(catalog, 'CBC Assessment Moderation', 'all');
     expect(leaveHit.results.some((r) => r.typeLabel === 'Teacher Leave Chit')).toBe(true);
+
+    // Also verify St. Raphael's own leave chits remain indexed
+    const stRaphaelAdmin = store
+      .listUsersForTenant(ST_RAPHAEL_TENANT_ID)
+      .find((u) => u.email === 'juma.j@straphael.ac.ke');
+    expect(stRaphaelAdmin).toBeDefined();
+    const stRaphaelWs = store.getWorkspace(ST_RAPHAEL_TENANT_ID, stRaphaelAdmin);
+    const stRaphaelCatalog = buildSystemSearchCatalog({
+      workspace: stRaphaelWs,
+      currentRole: stRaphaelAdmin!.role,
+      effectiveModules: getEffectiveUserModules(stRaphaelAdmin),
+      canAccessSuperAdmin: true,
+      isPlatformSuperAdmin: false,
+      darkMode: false,
+    });
+    expect(
+      runSystemSearch(stRaphaelCatalog, 'KNEC CBC Assessment', 'all').results.some(
+        (r) => r.typeLabel === 'Teacher Leave Chit'
+      )
+    ).toBe(true);
 
     // Modules & Workflows searchable
     const progHit = runSystemSearch(catalog, 'progressive report', 'navigation');
@@ -45,6 +67,7 @@ describe('Universal System Search Catalog & Ranking', () => {
 
     // Learners searchable by name or code with quick-jump secondary actions
     const sampleStu = ws.students[0];
+    expect(sampleStu).toBeDefined();
     const stuHit = runSystemSearch(catalog, sampleStu.studentCode, 'students');
     expect(stuHit.results[0]?.id).toBe(`stu-${sampleStu.id}`);
     expect(stuHit.results[0]?.secondaryActions?.some((a) => a.label === 'Report Card')).toBe(true);
@@ -52,6 +75,7 @@ describe('Universal System Search Catalog & Ranking', () => {
 
     // Invoices searchable by invoiceNumber & receipt
     const sampleInv = ws.invoices[0];
+    expect(sampleInv).toBeDefined();
     const invHit = runSystemSearch(catalog, sampleInv.invoiceNumber, 'finance');
     expect(invHit.results.some((r) => r.id === `inv-${sampleInv.id}`)).toBe(true);
 
@@ -66,10 +90,10 @@ describe('Universal System Search Catalog & Ranking', () => {
 
   it('strictly scopes universal search catalog to role permissions (Parent & Bursar)', () => {
     const parentUser = store
-      .listUsersForTenant(ST_RAPHAEL_TENANT_ID)
-      .find((u) => u.role === 'Parent');
+      .listUsersForTenant(HORIZON_TENANT_ID)
+      .find((u) => u.email === 'parent.kamau@mombasahorizon.ac.ke');
     expect(parentUser).toBeDefined();
-    const parentWs = store.getWorkspace(ST_RAPHAEL_TENANT_ID, parentUser);
+    const parentWs = store.getWorkspace(HORIZON_TENANT_ID, parentUser);
     const parentCatalog = buildSystemSearchCatalog({
       workspace: parentWs,
       currentRole: parentUser!.role,
@@ -91,10 +115,10 @@ describe('Universal System Search Catalog & Ranking', () => {
 
     // Bursar only sees finance/communications/analytics modules
     const bursarUser = store
-      .listUsersForTenant(ST_RAPHAEL_TENANT_ID)
+      .listUsersForTenant(HORIZON_TENANT_ID)
       .find((u) => u.role === 'Bursar');
     expect(bursarUser).toBeDefined();
-    const bursarWs = store.getWorkspace(ST_RAPHAEL_TENANT_ID, bursarUser);
+    const bursarWs = store.getWorkspace(HORIZON_TENANT_ID, bursarUser);
     const bursarCatalog = buildSystemSearchCatalog({
       workspace: bursarWs,
       currentRole: bursarUser!.role,

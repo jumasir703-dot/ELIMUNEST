@@ -2,6 +2,7 @@ import './server/env.ts';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
@@ -17,9 +18,11 @@ import {
   createUserSessionToken,
   extractBearerToken,
   isDeveloperRole,
+  isGroupDirectorRole,
   isSessionSecretConfigured,
   requireAdminAuth,
   requireDeveloperAuth,
+  requireGroupDirectorAuth,
   requireModule,
   requireRole,
   resolveLiveSessionFromToken,
@@ -118,11 +121,17 @@ app.use(
 
 const standardJsonParser = express.json({ limit: '1mb' });
 const largeJsonParser = express.json({ limit: '12mb' });
+const gzipBinaryParser = express.raw({ type: ['application/gzip', 'application/x-gzip', 'application/octet-stream'], limit: '15mb' });
 const LARGE_PAYLOAD_ROUTE_RE =
   /^\/api\/(finance\/expenses(\/[^/]+\/attachments)?|finance\/reconciliation\/import|exams\/scores\/batch|fees\/payments\/batch|students\/import|dev\/database\/restore|admin\/tenants(\/[^/]+\/(branding|metadata))?|tenants(\/[^/]+\/branding)?)$/i;
 
 app.use((req, res, next) => {
-  if (LARGE_PAYLOAD_ROUTE_RE.test(req.path)) {
+  if (
+    req.path === '/api/dev/database/restore' &&
+    /gzip|octet-stream/i.test(String(req.headers['content-type'] || ''))
+  ) {
+    gzipBinaryParser(req, res, next);
+  } else if (LARGE_PAYLOAD_ROUTE_RE.test(req.path)) {
     largeJsonParser(req, res, next);
   } else {
     standardJsonParser(req, res, next);
@@ -161,10 +170,13 @@ function authenticateWsSocket(token: string, ws: TenantWebSocket): boolean {
   const resolved = resolveLiveSessionFromToken(
     clean,
     (userId) => store.getUserById(userId),
-    (tid) => store.getTenantStatus(tid)
+    (tid) => store.getTenantStatusInfo(tid)
   );
   if (!resolved.ok) return false;
   if (resolved.liveUser.mustChangePassword && !resolved.claims.impersonatedBy) {
+    return false;
+  }
+  if (isGroupDirectorRole(resolved.liveUser.role)) {
     return false;
   }
   const devUser = isDeveloperRole(resolved.liveUser.role) && !resolved.claims.impersonatedBy;
@@ -253,7 +265,21 @@ if (!IS_VERCEL && !IS_TEST) {
     });
   }, 30000);
 
-  wss.on('close', () => clearInterval(heartbeatInterval));
+  const expirySweepInterval = setInterval(() => {
+    try {
+      const frozen = store.enforceAllTenantsAccessExpiry();
+      if (frozen > 0) {
+        void store.flushRemotePersist();
+      }
+    } catch {
+      // ignore sweep errors
+    }
+  }, 30000);
+
+  wss.on('close', () => {
+    clearInterval(heartbeatInterval);
+    clearInterval(expirySweepInterval);
+  });
 }
 
 function getTenantId(req: AuthenticatedRequest): string {
@@ -264,6 +290,13 @@ function getTenantId(req: AuthenticatedRequest): string {
   const authUser = req.authUser;
   if (!authUser) {
     throw new ConflictError('Authentication required.', 401);
+  }
+
+  if (isGroupDirectorRole(authUser.role)) {
+    throw new ConflictError(
+      'Forbidden: Group Directors have centralized read-only group analytics access only and cannot access or modify individual school tenant workspaces.',
+      403
+    );
   }
 
   if (isDeveloperRole(authUser.role) && !req.impersonation) {
@@ -286,6 +319,12 @@ function assertTenantParamAccess(req: AuthenticatedRequest, targetTenantId: stri
   if (!authUser) {
     throw new ConflictError('Authentication required.', 401);
   }
+  if (isGroupDirectorRole(authUser.role)) {
+    throw new ConflictError(
+      'Forbidden: Group Directors cannot modify individual school tenant records.',
+      403
+    );
+  }
   if (!(isDeveloperRole(authUser.role) && !req.impersonation) && authUser.tenantId !== targetTenantId) {
     throw new ConflictError(
       'Forbidden: Cross-tenant modification is not permitted for your account.',
@@ -297,7 +336,7 @@ function assertTenantParamAccess(req: AuthenticatedRequest, targetTenantId: stri
 
 const requireAuth = createUserAuthMiddleware(
   (userId) => store.getUserById(userId),
-  (tenantId) => store.getTenantStatus(tenantId)
+  (tenantId) => store.getTenantStatusInfo(tenantId)
 );
 
 // Ensure remote KV store (when configured) is hydrated before serving API requests
@@ -378,7 +417,11 @@ app.post('/api/auth/login', loginLimiter, async (req, res, next) => {
   try {
     const { user, tenant, emailDomain } = await store.authenticateUser(req.body || {});
     const session = createUserSessionToken(user, {
-      tenantName: tenant ? tenant.name : 'elimuNest Platform Control',
+      tenantName: tenant
+        ? tenant.name
+        : isGroupDirectorRole(user.role)
+        ? 'Group Director Analytics Portal'
+        : 'elimuNest Platform Control',
       emailDomain,
     });
     res.json(session);
@@ -442,7 +485,7 @@ app.post('/api/auth/logout', (req, res) => {
     const resolved = resolveLiveSessionFromToken(
       token,
       (userId) => store.getUserById(userId),
-      (tid) => store.getTenantStatus(tid)
+      (tid) => store.getTenantStatusInfo(tid)
     );
     if (resolved.ok && !resolved.claims.impersonatedBy) {
       store.revokeUserSessions(resolved.liveUser.id);
@@ -514,12 +557,16 @@ app.use('/api', requireAuth);
 app.get('/api/auth/session', (req: AuthenticatedRequest, res) => {
   const user = req.authUser!;
   const tenant =
-    user.tenantId !== 'platform'
+    user.tenantId !== 'platform' && user.tenantId !== 'group'
       ? store.listTenants().find((t) => t.id === user.tenantId)
       : undefined;
   res.json({
     user,
-    tenantName: tenant ? tenant.name : 'elimuNest Platform Control',
+    tenantName: tenant
+      ? tenant.name
+      : isGroupDirectorRole(user.role)
+      ? 'Group Director Analytics Portal'
+      : 'elimuNest Platform Control',
     emailDomain: tenant?.emailDomain,
     ...(req.impersonation ? { impersonator: req.impersonation } : {}),
   });
@@ -544,7 +591,11 @@ app.post('/api/auth/change-password', async (req: AuthenticatedRequest, res, nex
     );
     await store.flushRemotePersist();
     const session = createUserSessionToken(user, {
-      tenantName: tenant ? tenant.name : 'elimuNest Platform Control',
+      tenantName: tenant
+        ? tenant.name
+        : isGroupDirectorRole(user.role)
+        ? 'Group Director Analytics Portal'
+        : 'elimuNest Platform Control',
       emailDomain,
     });
     res.json(session);
@@ -734,15 +785,52 @@ app.post(
 );
 
 app.patch(
+  '/api/dev/tenants/:id',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = developerService.updateTenantDetails(
+        req.authUser!,
+        String(req.params.id),
+        req.body || {}
+      );
+      await store.flushRemotePersist();
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.patch(
   '/api/dev/tenants/:id/subscription',
   requireDeveloperAuth('dev:subscriptions'),
-  (req: AuthenticatedRequest, res, next) => {
+  async (req: AuthenticatedRequest, res, next) => {
     try {
       const result = developerService.updateSubscriptionLifecycle(
         req.authUser!,
         String(req.params.id),
         req.body || {}
       );
+      await store.flushRemotePersist();
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/dev/tenants/:id/record-payment',
+  requireDeveloperAuth('dev:subscriptions'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = developerService.recordSubscriptionPayment(
+        req.authUser!,
+        String(req.params.id),
+        req.body || {}
+      );
+      await store.flushRemotePersist();
       res.json(result);
     } catch (err) {
       next(err);
@@ -753,13 +841,14 @@ app.patch(
 app.patch(
   '/api/dev/tenants/:id/kill-switch',
   requireDeveloperAuth('dev:subscriptions'),
-  (req: AuthenticatedRequest, res, next) => {
+  async (req: AuthenticatedRequest, res, next) => {
     try {
       const result = developerService.toggleKillSwitch(
         req.authUser!,
         String(req.params.id),
         req.body || {}
       );
+      await store.flushRemotePersist();
       res.json(result);
     } catch (err) {
       next(err);
@@ -900,7 +989,17 @@ app.get(
   requireDeveloperAuth('dev:telemetry'),
   (req: AuthenticatedRequest, res, next) => {
     try {
-      const snapshot = developerService.exportDatabaseSnapshot(req.authUser!);
+      const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId.trim() : undefined;
+      const format = typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : 'json';
+      const snapshot = developerService.exportDatabaseSnapshot(req.authUser!, tenantId);
+      if (format === 'gz' || format === 'gzip') {
+        const gz = gzipSync(Buffer.from(JSON.stringify(snapshot), 'utf-8'), { level: 9 });
+        const fileName = `${snapshot.fileName}.gz`;
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.send(gz);
+        return;
+      }
       res.json(snapshot);
     } catch (err) {
       next(err);
@@ -913,7 +1012,33 @@ app.post(
   requireDeveloperAuth('dev:telemetry'),
   async (req: AuthenticatedRequest, res, next) => {
     try {
-      const result = developerService.restoreDatabaseSnapshot(req.authUser!, req.body);
+      const modeParam = req.query.mode === 'merge' ? 'merge' : req.query.mode === 'replace' ? 'replace' : undefined;
+      let payload: unknown = req.body;
+      let bodyMode: 'replace' | 'merge' | undefined = modeParam;
+
+      if (Buffer.isBuffer(req.body)) {
+        const jsonText = gunzipSync(req.body).toString('utf-8');
+        payload = JSON.parse(jsonText);
+      } else if (
+        req.body &&
+        typeof req.body === 'object' &&
+        typeof (req.body as { gzipBase64?: unknown }).gzipBase64 === 'string'
+      ) {
+        const bodyObj = req.body as { gzipBase64: string; mode?: 'replace' | 'merge' };
+        if (!bodyMode && (bodyObj.mode === 'merge' || bodyObj.mode === 'replace')) {
+          bodyMode = bodyObj.mode;
+        }
+        const jsonText = gunzipSync(Buffer.from(bodyObj.gzipBase64, 'base64')).toString('utf-8');
+        payload = JSON.parse(jsonText);
+      } else if (
+        req.body &&
+        typeof req.body === 'object' &&
+        ((req.body as { mode?: unknown }).mode === 'merge' || (req.body as { mode?: unknown }).mode === 'replace')
+      ) {
+        bodyMode = (req.body as { mode: 'merge' | 'replace' }).mode;
+      }
+
+      const result = developerService.restoreDatabaseSnapshot(req.authUser!, payload, bodyMode);
       await store.flushRemotePersist();
       res.json(result);
     } catch (err) {
@@ -949,11 +1074,165 @@ app.post(
   }
 );
 
+// Developer Control Plane — School Groups Layer (/api/dev/groups*)
+app.get(
+  '/api/dev/groups',
+  requireDeveloperAuth('dev:tenants'),
+  (req: AuthenticatedRequest, res, next) => {
+    try {
+      const overview = developerService.listSchoolGroups(req.authUser!);
+      res.json(overview);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/dev/groups',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = developerService.createSchoolGroup(req.authUser!, req.body || {});
+      await store.flushRemotePersist();
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.patch(
+  '/api/dev/groups/:id',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = developerService.updateSchoolGroup(
+        req.authUser!,
+        String(req.params.id),
+        req.body || {}
+      );
+      await store.flushRemotePersist();
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.put(
+  '/api/dev/groups/:id/tenants',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = developerService.setSchoolGroupTenants(
+        req.authUser!,
+        String(req.params.id),
+        Array.isArray(req.body?.tenantIds) ? req.body.tenantIds : []
+      );
+      await store.flushRemotePersist();
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/dev/groups/:id/directors',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = await developerService.inviteGroupDirector(
+        req.authUser!,
+        String(req.params.id),
+        req.body || {}
+      );
+      await store.flushRemotePersist();
+      res.status(201).json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.put(
+  '/api/dev/groups/:id/directors',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = developerService.setSchoolGroupDirectors(
+        req.authUser!,
+        String(req.params.id),
+        Array.isArray(req.body?.directorUserIds) ? req.body.directorUserIds : []
+      );
+      await store.flushRemotePersist();
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.patch(
+  '/api/dev/groups/directors/:userId/status',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = developerService.updateGroupDirectorStatus(
+        req.authUser!,
+        String(req.params.userId),
+        req.body?.status
+      );
+      await store.flushRemotePersist();
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/dev/groups/directors/:userId/reset-password',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = await developerService.resetGroupDirectorPassword(
+        req.authUser!,
+        String(req.params.userId),
+        req.body || {}
+      );
+      await store.flushRemotePersist();
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Centralized Read-Only Group Director Analytics Portal (/api/group-director/*)
+app.get(
+  '/api/group-director/analytics',
+  requireGroupDirectorAuth(),
+  (req: AuthenticatedRequest, res, next) => {
+    try {
+      const groupId =
+        typeof req.query.groupId === 'string' && req.query.groupId.trim()
+          ? req.query.groupId.trim()
+          : undefined;
+      const analytics = store.getGroupDirectorAnalytics(req.authUser!.id, groupId);
+      res.json(analytics);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 // Admin Auth & Service Layer Endpoints (live-user checked via unified session token)
 const adminGuard = requireAdminAuth(
   ['Developer', 'Super Admin', 'Admin'],
   (userId) => store.getUserById(userId),
-  (tenantId) => store.getTenantStatus(tenantId)
+  (tenantId) => store.getTenantStatusInfo(tenantId)
 );
 
 app.get('/api/admin/tenants', adminGuard, (req: AdminAuthenticatedRequest, res, next) => {
@@ -1262,6 +1541,21 @@ app.get('/api/workspace', (req: AuthenticatedRequest, res, next) => {
     const workspace = store.getWorkspace(tenantId, req.authUser);
     if (!(isDeveloperRole(req.authUser?.role) && !req.impersonation)) {
       workspace.tenants = [workspace.tenant];
+    }
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (acceptEncoding.includes('gzip')) {
+      const payload = JSON.stringify(workspace);
+      if (payload.length > 32 * 1024) {
+        const compressed = gzipSync(Buffer.from(payload, 'utf-8'));
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.send(compressed);
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.send(payload);
+      return;
     }
     res.json(workspace);
   } catch (err) {
@@ -2903,7 +3197,11 @@ app.post('/api/notifications/read', (req: AuthenticatedRequest, res, next) => {
 // Error Handler
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof ConflictError) {
-    res.status(err.statusCode).json({ error: err.message });
+    res.status(err.statusCode).json({
+      error: err.message,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.meta || {}),
+    });
     return;
   }
   if (err instanceof SmsNotConfiguredError) {

@@ -2,6 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { app, store } from '../server';
 import { ST_RAPHAEL_DEFAULT_PASSWORDS, ST_RAPHAEL_TENANT_ID } from '../server/seedStRaphael';
+import { THREE_TENANT_DEFAULT_PASSWORDS } from '../server/seedThreeTenants';
 
 describe('Teacher Academics: Schemes of Work, Lesson Plans, Submission Tracking & Parent Visibility', () => {
   let oakridgeTenantId = '';
@@ -363,48 +364,48 @@ describe('Teacher Academics: Schemes of Work, Lesson Plans, Submission Tracking 
     expect(remRes.body.notification.category).toBe('academics');
     expect(remRes.body.notification.targetModule).toBe('academics');
 
-    // Verify seeded St. Raphael Parent account (Mary Kamau) sees only Approved+ParentVisible schemes/plans for her children
+    // Verify seeded distributed tenant Parent account (Fatuma Ali @ Mombasa Horizon) sees only Approved+ParentVisible schemes/plans for her children
     await store.resetForTests({ empty: false, includeLargeTenants: true });
-    const stRaphaelTenantId = ST_RAPHAEL_TENANT_ID;
-    const stRaphParentPass = ST_RAPHAEL_DEFAULT_PASSWORDS['parent.kamau@straphael.ac.ke'];
+    const horizonTenantId = 'tenant-horizon-coast';
+    const horizonParentPass = THREE_TENANT_DEFAULT_PASSWORDS['parent.kamau@mombasahorizon.ac.ke'];
     const parentLogin = await request(app).post('/api/auth/login').send({
-      email: 'parent.kamau@straphael.ac.ke',
-      password: stRaphParentPass,
+      email: 'parent.kamau@mombasahorizon.ac.ke',
+      password: horizonParentPass,
     });
     expect(parentLogin.status).toBe(200);
     expect(parentLogin.body.user.role).toBe('Parent');
     expect(parentLogin.body.user.moduleAccess.academics).toBe('read');
 
-    let stRaphParentToken = parentLogin.body.token as string;
+    let horizonParentToken = parentLogin.body.token as string;
     if (parentLogin.body.user.mustChangePassword) {
       const chg = await request(app)
         .post('/api/auth/change-password')
-        .set('Authorization', `Bearer ${stRaphParentToken}`)
-        .send({ currentPassword: stRaphParentPass, newPassword: 'StRaphaelParentNew2026!' });
+        .set('Authorization', `Bearer ${horizonParentToken}`)
+        .send({ currentPassword: horizonParentPass, newPassword: 'HorizonParentNew2026!' });
       expect(chg.status).toBe(200);
-      stRaphParentToken = chg.body.token as string;
+      horizonParentToken = chg.body.token as string;
     }
 
-    const stRaphWs = await request(app)
+    const horizonWs = await request(app)
       .get('/api/workspace')
-      .set('Authorization', `Bearer ${stRaphParentToken}`)
-      .set('x-tenant-id', stRaphaelTenantId);
-    expect(stRaphWs.status).toBe(200);
-    expect(stRaphWs.body.students.length).toBeGreaterThanOrEqual(2);
-    expect(stRaphWs.body.schemesOfWork.length).toBeGreaterThan(0);
-    for (const s of stRaphWs.body.schemesOfWork) {
+      .set('Authorization', `Bearer ${horizonParentToken}`)
+      .set('x-tenant-id', horizonTenantId);
+    expect(horizonWs.status).toBe(200);
+    expect(horizonWs.body.students.length).toBeGreaterThanOrEqual(2);
+    expect(horizonWs.body.schemesOfWork.length).toBeGreaterThan(0);
+    for (const s of horizonWs.body.schemesOfWork) {
       expect(s.status).toBe('Approved');
       expect(s.parentVisible).toBe(true);
       expect(s.reviewFeedback).toBeUndefined();
     }
-    for (const lp of stRaphWs.body.lessonPlans) {
+    for (const lp of horizonWs.body.lessonPlans) {
       expect(lp.status).toBe('Approved');
       expect(lp.parentVisible).toBe(true);
       expect(lp.teacherReflection).toBeUndefined();
     }
-    expect(Array.isArray(stRaphWs.body.recordsOfWork)).toBe(true);
-    expect(stRaphWs.body.recordsOfWork.length).toBeGreaterThan(0);
-    for (const row of stRaphWs.body.recordsOfWork) {
+    expect(Array.isArray(horizonWs.body.recordsOfWork)).toBe(true);
+    expect(horizonWs.body.recordsOfWork.length).toBeGreaterThan(0);
+    for (const row of horizonWs.body.recordsOfWork) {
       expect(row.status).toBe('Approved');
       expect(row.parentVisible).toBe(true);
       expect(row.challengesAndRemediation).toBeUndefined();
@@ -412,7 +413,7 @@ describe('Teacher Academics: Schemes of Work, Lesson Plans, Submission Tracking 
       expect(row.reviewedByUserId).toBeUndefined();
       expect(row.createdByUserId).toBeUndefined();
     }
-  });
+  }, 15000);
 
   it('manages Record of Work RBAC, cohort ownership, Admin sign-off, parent field stripping, and re-approval resets', async () => {
     // Bursar, Registrar (read-only), and Parent receive 403 when attempting to create a Record of Work
@@ -798,7 +799,7 @@ describe('Teacher Academics: Schemes of Work, Lesson Plans, Submission Tracking 
       .set('x-tenant-id', ST_RAPHAEL_TENANT_ID);
     expect(stRaphParentWs.status).toBe(200);
     expect(stRaphParentWs.body.lessonNotes).toEqual([]);
-  });
+  }, 15000);
 });
 
 

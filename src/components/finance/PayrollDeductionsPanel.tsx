@@ -37,6 +37,9 @@ export function PayrollDeductionsPanel({
     entry: PayrollEntry;
   } | null>(null);
   const [actionReason, setActionReason] = useState('');
+  const [staffSearch, setStaffSearch] = useState('');
+  const [payrollPage, setPayrollPage] = useState(1);
+  const PAYROLL_PAGE_SIZE = 50;
 
   const activeSchedule = useMemo(() => {
     const periodDate = `${payPeriod}-01`;
@@ -49,6 +52,31 @@ export function PayrollDeductionsPanel({
   const scopedEntries = useMemo(
     () => payrollEntries.filter((p) => p.payPeriod === payPeriod && !p.voided),
     [payrollEntries, payPeriod]
+  );
+
+  const filteredPayrollEntries = useMemo(() => {
+    const q = staffSearch.trim().toLowerCase();
+    if (!q) return scopedEntries;
+    return scopedEntries.filter(
+      (p) =>
+        p.staffName.toLowerCase().includes(q) ||
+        p.designation.toLowerCase().includes(q) ||
+        p.staffCategory.toLowerCase().includes(q)
+    );
+  }, [scopedEntries, staffSearch]);
+
+  const payrollTotalPages = Math.max(
+    1,
+    Math.ceil(filteredPayrollEntries.length / PAYROLL_PAGE_SIZE)
+  );
+  const safePayrollPage = Math.min(payrollPage, payrollTotalPages);
+  const paginatedPayrollEntries = useMemo(
+    () =>
+      filteredPayrollEntries.slice(
+        (safePayrollPage - 1) * PAYROLL_PAGE_SIZE,
+        safePayrollPage * PAYROLL_PAGE_SIZE
+      ),
+    [filteredPayrollEntries, safePayrollPage]
   );
 
   const totals = useMemo(
@@ -556,6 +584,23 @@ export function PayrollDeductionsPanel({
       </div>
 
       <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+          <input
+            type="search"
+            value={staffSearch}
+            onChange={(e) => {
+              setStaffSearch(e.target.value);
+              setPayrollPage(1);
+            }}
+            placeholder="Filter payroll by staff name, category, or designation..."
+            className="w-full max-w-sm rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+          />
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            Showing {filteredPayrollEntries.length === 0 ? 0 : (safePayrollPage - 1) * PAYROLL_PAGE_SIZE + 1}–
+            {Math.min(safePayrollPage * PAYROLL_PAGE_SIZE, filteredPayrollEntries.length)} of{' '}
+            {filteredPayrollEntries.length} staff entries
+          </span>
+        </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[1100px] text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
@@ -573,14 +618,16 @@ export function PayrollDeductionsPanel({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {scopedEntries.length === 0 ? (
+              {paginatedPayrollEntries.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
-                    No payroll entries for {payPeriod}. Click Sync Staff Roster above to generate payroll.
+                    {scopedEntries.length === 0
+                      ? `No payroll entries for ${payPeriod}. Click Sync Staff Roster above to generate payroll.`
+                      : 'No staff entries match your filter.'}
                   </td>
                 </tr>
               ) : (
-                scopedEntries.map((p) => {
+                paginatedPayrollEntries.map((p) => {
                   const empNssf = p.employerNssf ?? p.nssf;
                   const empHousing = p.employerHousingLevy ?? p.housingLevy;
                   const empNita = p.employerNita ?? (activeSchedule?.nitaLevy ?? 50);
@@ -722,6 +769,31 @@ export function PayrollDeductionsPanel({
             </tbody>
           </table>
         </div>
+        {payrollTotalPages > 1 && (
+          <div className="flex items-center justify-between border-t border-slate-200 px-4 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300">
+            <span>
+              Page {safePayrollPage} of {payrollTotalPages}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePayrollPage <= 1}
+                onClick={() => setPayrollPage((p) => Math.max(1, p - 1))}
+                className="rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={safePayrollPage >= payrollTotalPages}
+                onClick={() => setPayrollPage((p) => Math.min(payrollTotalPages, p + 1))}
+                className="rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {modalOpen && (

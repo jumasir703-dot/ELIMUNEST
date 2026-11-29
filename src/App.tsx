@@ -8,17 +8,21 @@ import {
   Building2,
   CalendarClock,
   CheckSquare,
+  Clock,
   Eye,
   EyeOff,
   GraduationCap,
   KeyRound,
   Landmark,
+  Lock,
   LogOut,
   Menu,
   MessageSquare,
   Moon,
+  RefreshCw,
   Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Sun,
   Terminal,
@@ -52,6 +56,9 @@ const ExamsModule = lazy(() =>
 const FinanceModule = lazy(() =>
   import('./components/FinanceModule').then((m) => ({ default: m.FinanceModule }))
 );
+const GroupDirectorDashboard = lazy(() =>
+  import('./components/GroupDirectorDashboard').then((m) => ({ default: m.GroupDirectorDashboard }))
+);
 const SettingsModule = lazy(() =>
   import('./components/SettingsModule').then((m) => ({ default: m.SettingsModule }))
 );
@@ -66,9 +73,12 @@ const TimetableModule = lazy(() =>
 );
 import {
   isDeveloperRoleClient,
+  isGroupDirectorRoleClient,
   saasApi,
+  setTenantSuspendedHandler,
   setUnauthorizedHandler,
   useTenantSocket,
+  type TenantSuspensionNotice,
 } from './lib/api';
 import { formatTimeAgo } from './lib/format';
 import {
@@ -80,9 +90,11 @@ import {
 } from './lib/theme';
 import {
   DEFAULT_TENANT_BRANDING,
+  formatRemainingAccessPeriod,
   getEffectiveUserModules,
   getModuleAccessLevel,
   PASSWORD_MIN_LENGTH,
+  resolveTenantAccessExpiryMs,
   validatePasswordStrength,
   type AuthSessionInfo,
   type NotificationItem,
@@ -138,6 +150,9 @@ function parseDevRoutePath(pathname: string): {
   if (clean === '/dev/subscriptions') {
     return { isDevRoute: true, devSection: 'subscriptions' };
   }
+  if (clean === '/dev/groups') {
+    return { isDevRoute: true, devSection: 'groups' };
+  }
   if (clean === '/dev/impersonation') {
     return { isDevRoute: true, devSection: 'impersonation' };
   }
@@ -181,12 +196,15 @@ export default function App() {
   const [tenantId, setTenantId] = useState<string>(() => {
     const initial = saasApi.getPersistedAuthSession();
     if (!initial) return '';
+    if (isGroupDirectorRoleClient(initial.user.role) && !initial.impersonator) return '';
     return isDeveloperRoleClient(initial.user.role) && !initial.impersonator
       ? 'tenant-oakridge'
       : initial.user.tenantId;
   });
   const [activeModule, setActiveModule] = useState<ModuleId>('analytics');
   const [workspace, setWorkspace] = useState<TenantWorkspaceData | null>(null);
+  const [suspendedWorkspaceNotice, setSuspendedWorkspaceNotice] =
+    useState<TenantSuspensionNotice | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -211,6 +229,9 @@ export default function App() {
   );
   const isPlatformSuperAdmin = Boolean(
     authSession && isDeveloperRoleClient(authSession.user.role) && !authSession.impersonator
+  );
+  const isGroupDirector = Boolean(
+    authSession && isGroupDirectorRoleClient(authSession.user.role) && !authSession.impersonator
   );
   const canAccessSuperAdmin =
     !authSession?.impersonator &&
@@ -237,10 +258,21 @@ export default function App() {
     setUnauthorizedHandler(() => {
       setAuthSession(null);
       setWorkspace(null);
+      setSuspendedWorkspaceNotice(null);
       setTenantId('');
     });
-    return () => setUnauthorizedHandler(null);
-  }, []);
+    setTenantSuspendedHandler((notice) => {
+      if (isPlatformSuperAdmin) return;
+      setSuspendedWorkspaceNotice(notice);
+      setSearchModalOpen(false);
+      setNotifDrawerOpen(false);
+      setMobileMenuOpen(false);
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+      setTenantSuspendedHandler(null);
+    };
+  }, [isPlatformSuperAdmin]);
 
   useEffect(() => {
     let active = true;
@@ -260,7 +292,9 @@ export default function App() {
         } else {
           setAuthSession(verified);
           setTenantId((prev) =>
-            isDeveloperRoleClient(verified.user.role) && !verified.impersonator
+            isGroupDirectorRoleClient(verified.user.role) && !verified.impersonator
+              ? ''
+              : isDeveloperRoleClient(verified.user.role) && !verified.impersonator
               ? prev || 'tenant-oakridge'
               : verified.user.tenantId
           );
@@ -286,24 +320,83 @@ export default function App() {
     }, 4500);
   }, []);
 
-  const loadWorkspace = useCallback(async (targetTenantId: string, silent = false) => {
-    if (!targetTenantId) return;
-    if (!silent) setLoading(true);
-    setError(null);
-    try {
-      const data = await saasApi.getWorkspace(targetTenantId);
-      setWorkspace(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load workspace data');
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
+  const loadWorkspace = useCallback(
+    async (targetTenantId: string, silent = false) => {
+      if (!targetTenantId) return;
+      if (!silent) setLoading(true);
+      setError(null);
+      try {
+        const data = await saasApi.getWorkspace(targetTenantId);
+        setWorkspace(data);
+        if (!isPlatformSuperAdmin && data.tenant.status === 'Suspended') {
+          setSuspendedWorkspaceNotice({
+            message: 'Workspace Frozen — Subscription Payment Required',
+            suspensionReason: data.tenant.suspensionReason,
+            accessExpiresAt: data.tenant.accessExpiresAt,
+            tenantName: data.tenant.name,
+          });
+        } else {
+          setSuspendedWorkspaceNotice(null);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to load workspace data');
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [isPlatformSuperAdmin]
+  );
 
   useEffect(() => {
-    if (!authSession || !tenantId || requiresPasswordChange || routeInfo.isDevRoute) return;
+    if (isGroupDirector && routeInfo.isDevRoute) {
+      navigatePath('/');
+    }
+  }, [isGroupDirector, routeInfo.isDevRoute, navigatePath]);
+
+  useEffect(() => {
+    if (!authSession || !tenantId || requiresPasswordChange || routeInfo.isDevRoute || isGroupDirector) {
+      return;
+    }
     loadWorkspace(tenantId);
-  }, [authSession, tenantId, requiresPasswordChange, routeInfo.isDevRoute, loadWorkspace]);
+  }, [authSession, tenantId, requiresPasswordChange, routeInfo.isDevRoute, isGroupDirector, loadWorkspace]);
+
+  // Real-time access period expiry watcher: automatically checks & triggers lock screen when timer hits zero
+  useEffect(() => {
+    if (
+      routeInfo.isDevRoute ||
+      !authSession ||
+      requiresPasswordChange ||
+      isPlatformSuperAdmin ||
+      isGroupDirector ||
+      !workspace?.tenant ||
+      workspace.tenant.status === 'Suspended' ||
+      workspace.tenant.autoFreezeOnExpiry === false
+    ) {
+      return;
+    }
+    const expiryMs = resolveTenantAccessExpiryMs(workspace.tenant);
+    if (expiryMs === null) return;
+    const delayMs = expiryMs - Date.now();
+    if (delayMs <= 0) {
+      loadWorkspace(tenantId, true);
+      return;
+    }
+    const timerId = window.setTimeout(
+      () => {
+        loadWorkspace(tenantId, true);
+      },
+      Math.min(delayMs + 300, 2_000_000_000)
+    );
+    return () => window.clearTimeout(timerId);
+  }, [
+    routeInfo.isDevRoute,
+    authSession,
+    requiresPasswordChange,
+    isPlatformSuperAdmin,
+    workspace?.tenant,
+    tenantId,
+    loadWorkspace,
+  ]);
 
   const handleWsEvent = useCallback(
     (event: WsServerEvent) => {
@@ -328,7 +421,7 @@ export default function App() {
   );
 
   const { connected: wsConnected } = useTenantSocket(
-    authSession && !requiresPasswordChange ? tenantId : '',
+    authSession && !requiresPasswordChange && !isGroupDirector ? tenantId : '',
     handleWsEvent,
     authSession?.token
   );
@@ -387,6 +480,7 @@ export default function App() {
     setAuthSession(session);
     setAuthChecking(false);
     setWorkspace(null);
+    setSuspendedWorkspaceNotice(null);
     setError(null);
     setOtpCurrentPassword('');
     setOtpNewPassword('');
@@ -401,6 +495,11 @@ export default function App() {
       setTenantId('tenant-oakridge');
       setActiveModule('analytics');
       navigatePath('/dev/telemetry');
+    } else if (isGroupDirectorRoleClient(session.user.role) && !session.impersonator) {
+      setTenantId('');
+      if (routeInfo.isDevRoute) {
+        navigatePath('/');
+      }
     } else {
       const allowed = getEffectiveUserModules(session.user);
       setTenantId(session.user.tenantId);
@@ -446,6 +545,7 @@ export default function App() {
   function handleImpersonationStarted(session: AuthSessionInfo) {
     setAuthSession(session);
     setWorkspace(null);
+    setSuspendedWorkspaceNotice(null);
     setError(null);
     setTenantId(session.user.tenantId);
     const allowed = getEffectiveUserModules(session.user);
@@ -456,6 +556,7 @@ export default function App() {
   async function handleExitImpersonation() {
     const restored = await saasApi.devExitImpersonation();
     setWorkspace(null);
+    setSuspendedWorkspaceNotice(null);
     setError(null);
     if (restored) {
       setAuthSession(restored);
@@ -472,6 +573,7 @@ export default function App() {
     await saasApi.logout();
     setAuthSession(null);
     setWorkspace(null);
+    setSuspendedWorkspaceNotice(null);
     setTenantId('');
     setActiveModule('analytics');
     setMobileMenuOpen(false);
@@ -526,7 +628,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!authSession || requiresPasswordChange || routeInfo.isDevRoute) return;
+    if (!authSession || requiresPasswordChange || routeInfo.isDevRoute || isGroupDirector) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -549,7 +651,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authSession, requiresPasswordChange, routeInfo.isDevRoute, searchModalOpen]);
+  }, [authSession, requiresPasswordChange, routeInfo.isDevRoute, isGroupDirector, searchModalOpen]);
 
   async function handleMarkAllRead() {
     if (!workspace) return;
@@ -713,6 +815,43 @@ export default function App() {
     );
   }
 
+  if (isGroupDirector && authSession) {
+    return (
+      <>
+        <Suspense
+          fallback={
+            <div className="flex min-h-screen items-center justify-center bg-slate-50 text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
+              Loading Group Director Portal...
+            </div>
+          }
+        >
+          <GroupDirectorDashboard
+            authSession={authSession}
+            darkMode={darkMode}
+            onToggleDarkMode={() => setDarkMode((d) => !d)}
+            onSignOut={handleSignOut}
+          />
+        </Suspense>
+        {toasts.length > 0 && (
+          <div className="fixed bottom-5 right-5 z-50 flex max-w-sm flex-col gap-2 no-print">
+            {toasts.map((t) => (
+              <div
+                key={t.id}
+                className={`rounded-lg border px-4 py-3 text-xs font-medium shadow-lg transition-all duration-150 ${
+                  t.tone === 'error'
+                    ? 'border-red-200 bg-red-50 text-red-900 dark:border-red-900 dark:bg-red-950 dark:text-red-100'
+                    : 'border-slate-200 bg-white text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
+                }`}
+              >
+                {t.title}
+              </div>
+            ))}
+          </div>
+        )}
+      </>
+    );
+  }
+
   if (routeInfo.isDevRoute) {
     return (
       <>
@@ -756,6 +895,106 @@ export default function App() {
           </div>
         )}
       </>
+    );
+  }
+
+  const isWorkspaceFrozen = Boolean(
+    !routeInfo.isDevRoute &&
+      authSession &&
+      !requiresPasswordChange &&
+      !isPlatformSuperAdmin &&
+      (suspendedWorkspaceNotice || workspace?.tenant.status === 'Suspended')
+  );
+
+  if (isWorkspaceFrozen && authSession) {
+    const frozenSchool =
+      suspendedWorkspaceNotice?.tenantName ||
+      workspace?.tenant.name ||
+      authSession.tenantName ||
+      'School Workspace';
+    const frozenReason =
+      suspendedWorkspaceNotice?.suspensionReason ||
+      workspace?.tenant.suspensionReason ||
+      'Your subscription access period has lapsed. Modules are automatically frozen until payment is completed.';
+    const frozenExpiry =
+      suspendedWorkspaceNotice?.accessExpiresAt || workspace?.tenant.accessExpiresAt;
+
+    return (
+      <div className="relative flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-10 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+        <button
+          type="button"
+          onClick={() => setDarkMode((d) => !d)}
+          aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+          className="absolute right-5 top-5 flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+        </button>
+
+        <div className="w-full max-w-lg rounded-xl border border-red-200 bg-white p-7 shadow-sm dark:border-red-900/60 dark:bg-slate-900">
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-red-600 text-white">
+              <Lock className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase tracking-wider text-red-600 dark:text-red-400">
+                <ShieldAlert className="h-3.5 w-3.5" />
+                Kill Switch Active · Modules Frozen
+              </div>
+              <h1 className="mt-1 font-display text-xl font-bold tracking-tight">
+                {frozenSchool}
+              </h1>
+              <p className="mt-0.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+                Signed in as {authSession.user.fullName} ({authSession.user.email})
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5 rounded-lg border border-red-200 bg-red-50/70 p-4 text-xs leading-relaxed text-red-900 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-200">
+            <p className="font-semibold">Workspace Frozen — Subscription Payment Required</p>
+            <p className="mt-1">{frozenReason}</p>
+            {frozenExpiry && (
+              <p className="mt-2 font-mono text-[11px] text-red-700 dark:text-red-300">
+                Access lapsed at: {new Date(frozenExpiry).toLocaleString()}
+              </p>
+            )}
+          </div>
+
+          <p className="mt-4 text-xs text-slate-600 dark:text-slate-400">
+            All academic, attendance, examination, finance, and portal modules are locked until your school administrator settles the subscription renewal with the platform provider.
+          </p>
+
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => loadWorkspace(tenantId)}
+                disabled={loading}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-700"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                {loading ? 'Checking Status...' : 'Check Payment Status'}
+              </button>
+              {authSession.impersonator && (
+                <button
+                  type="button"
+                  onClick={() => handleExitImpersonation()}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  Exit Impersonation → /dev
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
     );
   }
 
@@ -926,6 +1165,39 @@ export default function App() {
           </div>
         </div>
 
+        {/* Quick Search Trigger (Sidebar) */}
+        {workspace && (
+          <div className="px-3 pt-3 pb-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setSearchModalOpen(true);
+              }}
+              style={{
+                backgroundColor: sidebarTheme.inputBg,
+                borderColor: sidebarTheme.inputBorder,
+                color: sidebarTheme.mutedColor,
+              }}
+              className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-opacity hover:opacity-90"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Search className="h-4 w-4 shrink-0" />
+                <span className="truncate">Search system...</span>
+              </span>
+              <kbd
+                style={{
+                  borderColor: sidebarTheme.inputBorder,
+                  color: sidebarTheme.mutedColor,
+                }}
+                className="hidden shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold lg:inline"
+              >
+                Ctrl K
+              </kbd>
+            </button>
+          </div>
+        )}
+
         {/* Navigation Links */}
         <nav className="flex-1 space-y-1 overflow-y-auto p-3" aria-label="Main modules">
           {visibleNavItems.map((item) => {
@@ -1032,17 +1304,17 @@ export default function App() {
           </div>
         )}
         {/* Top Header Contract */}
-        <header className="tenant-header-bar sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b px-4 backdrop-blur sm:px-8 no-print">
-          <div className="flex min-w-0 items-center gap-3">
+        <header className="tenant-header-bar sticky top-0 z-20 flex h-16 items-center justify-between gap-2 border-b px-3 backdrop-blur sm:gap-4 sm:px-8 no-print">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <button
               onClick={() => setMobileMenuOpen(true)}
-              className="rounded-lg p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+              className="shrink-0 rounded-lg p-2 text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800"
               aria-label="Open menu"
             >
               <Menu className="h-5 w-5" />
             </button>
 
-            <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-2 text-sm">
+            <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-sm sm:gap-2">
               {activeBranding?.logoDataUrl && (
                 <img
                   src={activeBranding.logoDataUrl}
@@ -1051,29 +1323,29 @@ export default function App() {
                   className="tenant-pure-white h-6 w-6 shrink-0 rounded border border-slate-200 bg-white object-contain p-0.5 dark:border-slate-700"
                 />
               )}
-              <span className="hidden text-slate-400 sm:inline">elimuNest</span>
-              <span className="hidden text-slate-300 sm:inline dark:text-slate-700">/</span>
-              <span className="truncate font-medium text-slate-600 dark:text-slate-400">
+              <span className="hidden text-slate-400 md:inline">elimuNest</span>
+              <span className="hidden text-slate-300 md:inline dark:text-slate-700">/</span>
+              <span className="hidden truncate font-medium text-slate-600 sm:inline dark:text-slate-400">
                 {workspace?.tenant.name || authSession.tenantName || 'Loading...'}
               </span>
-              <span className="text-slate-300 dark:text-slate-700">/</span>
-              <span className="whitespace-nowrap font-semibold text-slate-900 dark:text-slate-100">
+              <span className="hidden text-slate-300 sm:inline dark:text-slate-700">/</span>
+              <span className="truncate font-semibold text-slate-900 dark:text-slate-100">
                 {activeNavLabel}
               </span>
             </nav>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             {workspace && (
               <button
                 type="button"
                 onClick={() => setSearchModalOpen(true)}
                 aria-label="Search system (Ctrl+K)"
-                className="flex h-10 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50/70 px-3 text-xs font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-white hover:text-slate-900 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                className="hidden h-10 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50/70 px-3 text-xs font-medium text-slate-600 transition-colors hover:border-slate-300 hover:bg-white hover:text-slate-900 md:flex dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300 dark:hover:border-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-100"
               >
                 <Search className="h-4 w-4 shrink-0 text-slate-400" />
-                <span className="hidden sm:inline">Search anything...</span>
-                <kbd className="hidden rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-400 md:inline dark:border-slate-700 dark:bg-slate-900">
+                <span>Search anything...</span>
+                <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-400 dark:border-slate-700 dark:bg-slate-900">
                   Ctrl K
                 </kbd>
               </button>
@@ -1120,6 +1392,51 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {/* Dedicated Mobile Search Bar (in normal flow below header so it never collides with header or module controls) */}
+        {workspace && (
+          <div className="border-b border-slate-200 bg-slate-50/90 px-3 py-2.5 md:hidden dark:border-slate-800 dark:bg-slate-900/90 no-print">
+            <button
+              type="button"
+              onClick={() => setSearchModalOpen(true)}
+              aria-label="Search system"
+              className="flex min-h-[44px] w-full items-center gap-2.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-left text-sm text-slate-500 shadow-2xs transition-colors hover:border-slate-300 hover:text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400 dark:hover:border-slate-600 dark:hover:text-slate-200"
+            >
+              <Search className="h-4 w-4 shrink-0 text-slate-400" />
+              <span className="min-w-0 flex-1 truncate">
+                Search learners, staff, receipts, or modules...
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* Expiring-Soon Subscription Access Notice */}
+        {workspace &&
+          !isPlatformSuperAdmin &&
+          workspace.tenant.status !== 'Suspended' &&
+          workspace.tenant.autoFreezeOnExpiry !== false &&
+          (() => {
+            const rem = formatRemainingAccessPeriod(
+              workspace.tenant.accessExpiresAt,
+              workspace.tenant.renewalDate
+            );
+            if (rem.remainingMs === null || rem.remainingMs <= 0 || rem.remainingMs > 7 * 86_400_000) {
+              return null;
+            }
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/90 px-4 py-2 text-xs text-amber-950 sm:px-8 no-print dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200">
+                <div className="flex items-center gap-2 font-medium">
+                  <Clock className="h-3.5 w-3.5 shrink-0 text-amber-700 dark:text-amber-400" />
+                  <span>
+                    Service Access Notice:{' '}
+                    <span className="font-mono font-semibold">{rem.label}</span> — modules will
+                    automatically freeze once the access period lapses until renewal payment is
+                    recorded.
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
 
         {/* Viewport Content */}
         <main className="mx-auto w-full max-w-[1360px] flex-1 p-4 sm:p-8">

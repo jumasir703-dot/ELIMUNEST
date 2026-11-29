@@ -4,6 +4,7 @@ import type {
   AcademicSubmissionDeadlineConfig,
   AcademicTerm,
   AcademicYear,
+  AccessPeriodUnit,
   AdminAuditEntry,
   AdmissionApplication,
   AdmissionStage,
@@ -24,6 +25,8 @@ import type {
   DayOfWeek,
   DevImpersonationTarget,
   DevPlatformTelemetry,
+  DevSchoolGroupsOverview,
+  DevSchoolGroupSummary,
   DirectMessage,
   EtimsVerificationRecord,
   ExamCycle,
@@ -38,6 +41,8 @@ import type {
   FeeWaiverMode,
   FeeWaiverRecord,
   FinanceAuditEntry,
+  GroupAuditEntry,
+  GroupDirectorAnalyticsPayload,
   ImpersonatorMeta,
   IndependentVotelineItem,
   LeaveOutChit,
@@ -69,6 +74,8 @@ import type {
   SchemeOfWork,
   SchemeOfWorkWeek,
   SchoolExpense,
+  SchoolGroupPricingConfig,
+  SchoolGroupStatus,
   StaffAttendanceRecord,
   StaffCategory,
   Student,
@@ -89,6 +96,7 @@ import type {
   TenantMpesaConfig,
   TenantPlan,
   TenantStatus,
+  TenantSubscriptionPayment,
   TenantUser,
   TenantWorkspaceData,
   TimetableLesson,
@@ -103,11 +111,23 @@ import type {
 const AUTH_SESSION_STORAGE_KEY = 'elimunest_auth_session_v1';
 const DEV_RESTORE_SESSION_STORAGE_KEY = 'elimunest_dev_restore_session_v1';
 
+export interface TenantSuspensionNotice {
+  message: string;
+  suspensionReason?: string;
+  accessExpiresAt?: string;
+  tenantName?: string;
+}
+
 let memoryAuthSession: AuthSessionInfo | null = null;
 let unauthorizedHandler: (() => void) | null = null;
+let tenantSuspendedHandler: ((notice: TenantSuspensionNotice) => void) | null = null;
 
 export function setUnauthorizedHandler(fn: (() => void) | null) {
   unauthorizedHandler = fn;
+}
+
+export function setTenantSuspendedHandler(fn: ((notice: TenantSuspensionNotice) => void) | null) {
+  tenantSuspendedHandler = fn;
 }
 
 function readStoredAuthSession(): AuthSessionInfo | null {
@@ -157,6 +177,10 @@ function isPrivilegedRole(role: UserRole): boolean {
 
 export function isDeveloperRoleClient(role?: UserRole): boolean {
   return role === 'Developer';
+}
+
+export function isGroupDirectorRoleClient(role?: UserRole): boolean {
+  return role === 'Group Director';
 }
 
 function readDevRestoreSession(): AuthSessionInfo | null {
@@ -217,15 +241,40 @@ async function apiRequest<T>(
 
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
+    let errorPayload: {
+      error?: string;
+      code?: string;
+      suspensionReason?: string;
+      accessExpiresAt?: string;
+      tenantName?: string;
+    } | null = null;
     try {
-      const payload = (await response.json()) as { error?: string };
-      if (payload?.error) message = payload.error;
+      errorPayload = (await response.json()) as {
+        error?: string;
+        code?: string;
+        suspensionReason?: string;
+        accessExpiresAt?: string;
+        tenantName?: string;
+      };
+      if (errorPayload?.error) message = errorPayload.error;
     } catch {
       // keep default message
     }
     if (response.status === 401 && !skipAuth) {
       writeStoredAuthSession(null);
       unauthorizedHandler?.();
+    } else if (
+      response.status === 403 &&
+      !skipAuth &&
+      (errorPayload?.code === 'TENANT_SUSPENDED' ||
+        message.includes('Tenant Suspended (Kill Switch Active)'))
+    ) {
+      tenantSuspendedHandler?.({
+        message,
+        suspensionReason: errorPayload?.suspensionReason,
+        accessExpiresAt: errorPayload?.accessExpiresAt,
+        tenantName: errorPayload?.tenantName,
+      });
     }
     throw new Error(message);
   }
@@ -322,7 +371,7 @@ export const saasApi = {
     academicYear?: string;
     currentTerm?: string;
     currency: CurrencyCode;
-    plan?: 'Enterprise' | 'Growth';
+    plan?: TenantPlan;
     fullName: string;
     email: string;
     password: string;
@@ -548,6 +597,10 @@ export const saasApi = {
     rooms: string[];
     leadTeacherName: string;
     leadTeacherEmail: string;
+    accessExpiresAt?: string;
+    accessDurationValue?: number;
+    accessDurationUnit?: AccessPeriodUnit;
+    autoFreezeOnExpiry?: boolean;
   }) {
     return adminApiRequest<{ tenant: Tenant; auditEntry: AdminAuditEntry }>('/api/admin/tenants', {
       method: 'POST',
@@ -2097,6 +2150,11 @@ export const saasApi = {
     learnerCap?: number;
     subscriptionCycle?: SubscriptionCycle;
     renewalDate?: string;
+    accessStartsAt?: string;
+    accessExpiresAt?: string;
+    accessDurationValue?: number;
+    accessDurationUnit?: AccessPeriodUnit;
+    autoFreezeOnExpiry?: boolean;
     branding?: Partial<TenantBranding>;
     adminFullName: string;
     adminEmail?: string;
@@ -2116,6 +2174,25 @@ export const saasApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  devUpdateTenantDetails(
+    tenantId: string,
+    payload: {
+      name?: string;
+      location?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      postalAddress?: string;
+    }
+  ) {
+    return devApiRequest<{ tenant: Tenant; auditEntry: AdminAuditEntry }>(
+      `/api/dev/tenants/${tenantId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
   },
 
   devListTenantAccounts(tenantId: string) {
@@ -2175,6 +2252,8 @@ export const saasApi = {
       learnerCap?: number;
       subscriptionCycle?: SubscriptionCycle;
       renewalDate?: string;
+      accessExpiresAt?: string;
+      autoFreezeOnExpiry?: boolean;
     }
   ) {
     return devApiRequest<{ tenant: Tenant; auditEntry: AdminAuditEntry }>(
@@ -2186,9 +2265,39 @@ export const saasApi = {
     );
   },
 
+  devRecordSubscriptionPayment(
+    tenantId: string,
+    payload: {
+      amount: number;
+      currency?: CurrencyCode;
+      method?: PaymentMethod;
+      reference: string;
+      durationValue?: number;
+      durationUnit?: AccessPeriodUnit;
+      accessExpiresAt?: string;
+      notes?: string;
+      plan?: TenantPlan;
+      subscriptionCycle?: SubscriptionCycle;
+    }
+  ) {
+    return devApiRequest<{
+      tenant: Tenant;
+      payment: TenantSubscriptionPayment;
+      auditEntry: AdminAuditEntry;
+    }>(`/api/dev/tenants/${tenantId}/record-payment`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
   devToggleKillSwitch(
     tenantId: string,
-    payload: { status: TenantStatus; reason?: string }
+    payload: {
+      status: TenantStatus;
+      reason?: string;
+      accessExpiresAt?: string;
+      disableAutoFreeze?: boolean;
+    }
   ) {
     return devApiRequest<{ tenant: Tenant; auditEntry: AdminAuditEntry }>(
       `/api/dev/tenants/${tenantId}/kill-switch`,
@@ -2264,24 +2373,110 @@ export const saasApi = {
     }>('/api/health', { skipAuth: true });
   },
 
-  devExportDatabase() {
+  devExportDatabase(tenantId?: string) {
+    const query = tenantId ? `?tenantId=${encodeURIComponent(tenantId)}` : '';
     return devApiRequest<{
       exportedAt: string;
       fileName: string;
       state: unknown;
-    }>('/api/dev/database/export');
+    }>(`/api/dev/database/export${query}`);
   },
 
-  devRestoreDatabase(snapshot: unknown) {
+  async devExportDatabaseGz(tenantId?: string): Promise<{ blob: Blob; fileName: string }> {
+    const activeAuth = readStoredAuthSession();
+    if (!activeAuth || activeAuth.impersonator || !isDeveloperRoleClient(activeAuth.user.role)) {
+      throw new Error('Developer authentication required.');
+    }
+    const params = new URLSearchParams({ format: 'gz' });
+    if (tenantId) params.set('tenantId', tenantId);
+    const response = await fetch(`/api/dev/database/export?${params.toString()}`, {
+      headers: {
+        Authorization: `Bearer ${activeAuth.token}`,
+      },
+    });
+    if (!response.ok) {
+      let msg = `Database export failed (${response.status}).`;
+      try {
+        const err = (await response.json()) as { error?: string };
+        if (err?.error) msg = err.error;
+      } catch {
+        // ignore parse error
+      }
+      throw new Error(msg);
+    }
+    const disposition = response.headers.get('content-disposition') || '';
+    const match = /filename="([^"]+)"/i.exec(disposition);
+    const fileName =
+      match?.[1] || `elimunest-backup-${new Date().toISOString().slice(0, 10)}.json.gz`;
+    const blob = await response.blob();
+    return { blob, fileName };
+  },
+
+  devRestoreDatabase(snapshot: unknown, mode?: 'replace' | 'merge') {
+    const query = mode ? `?mode=${mode}` : '';
     return devApiRequest<{
       restoredTenants: number;
       restoredUsers: number;
       restoredStudents: number;
       auditEntry: AdminAuditEntry;
-    }>('/api/dev/database/restore', {
+    }>(`/api/dev/database/restore${query}`, {
       method: 'POST',
       body: JSON.stringify(snapshot),
     });
+  },
+
+  async devRestoreDatabaseFile(
+    file: File,
+    mode?: 'replace' | 'merge'
+  ): Promise<{
+    restoredTenants: number;
+    restoredUsers: number;
+    restoredStudents: number;
+    auditEntry: AdminAuditEntry;
+  }> {
+    const activeAuth = readStoredAuthSession();
+    if (!activeAuth || activeAuth.impersonator || !isDeveloperRoleClient(activeAuth.user.role)) {
+      throw new Error('Developer authentication required.');
+    }
+    const isGz = /\.gz$/i.test(file.name) || file.type === 'application/gzip';
+    let bodyBlob: Blob = file;
+    let sendAsGzip = isGz;
+    if (!isGz && typeof CompressionStream !== 'undefined') {
+      bodyBlob = await new Response(
+        file.stream().pipeThrough(new CompressionStream('gzip'))
+      ).blob();
+      sendAsGzip = true;
+    }
+    const query = mode ? `?mode=${mode}` : '';
+    if (sendAsGzip) {
+      const response = await fetch(`/api/dev/database/restore${query}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${activeAuth.token}`,
+          'Content-Type': 'application/gzip',
+        },
+        body: bodyBlob,
+      });
+      if (!response.ok) {
+        let msg = `Restore failed (${response.status}).`;
+        try {
+          const err = (await response.json()) as { error?: string };
+          if (err?.error) msg = err.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      return (await response.json()) as {
+        restoredTenants: number;
+        restoredUsers: number;
+        restoredStudents: number;
+        auditEntry: AdminAuditEntry;
+      };
+    }
+    const text = await file.text();
+    const parsed = JSON.parse(text) as unknown;
+    return this.devRestoreDatabase(parsed, mode);
   },
 
   getDevStatutoryRates() {
@@ -2311,6 +2506,123 @@ export const saasApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  // Developer Control Plane — School Groups Layer
+  listDevSchoolGroups() {
+    return devApiRequest<DevSchoolGroupsOverview>('/api/dev/groups');
+  },
+
+  createDevSchoolGroup(payload: {
+    name: string;
+    description?: string;
+    headquarters?: string;
+    contactEmail?: string;
+    contactPhone?: string;
+    tenantIds?: string[];
+    directorUserIds?: string[];
+    pricing?: Partial<SchoolGroupPricingConfig>;
+    status?: SchoolGroupStatus;
+  }) {
+    return devApiRequest<{ summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry }>(
+      '/api/dev/groups',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  updateDevSchoolGroup(
+    groupId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      headquarters?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      status?: SchoolGroupStatus;
+      pricing?: Partial<SchoolGroupPricingConfig>;
+    }
+  ) {
+    return devApiRequest<{ summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry }>(
+      `/api/dev/groups/${encodeURIComponent(groupId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      }
+    );
+  },
+
+  setDevSchoolGroupTenants(groupId: string, tenantIds: string[]) {
+    return devApiRequest<{ summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry }>(
+      `/api/dev/groups/${encodeURIComponent(groupId)}/tenants`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ tenantIds }),
+      }
+    );
+  },
+
+  inviteDevGroupDirector(
+    groupId: string,
+    payload: {
+      fullName: string;
+      email: string;
+      phone?: string;
+      password?: string;
+      requirePasswordChange?: boolean;
+    }
+  ) {
+    return devApiRequest<{
+      director: TenantUser;
+      oneTimePassword: string;
+      summary: DevSchoolGroupSummary;
+      auditEntry: GroupAuditEntry;
+    }>(`/api/dev/groups/${encodeURIComponent(groupId)}/directors`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  setDevSchoolGroupDirectors(groupId: string, directorUserIds: string[]) {
+    return devApiRequest<{ summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry }>(
+      `/api/dev/groups/${encodeURIComponent(groupId)}/directors`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ directorUserIds }),
+      }
+    );
+  },
+
+  setDevGroupDirectorStatus(userId: string, status: 'Active' | 'Disabled') {
+    return devApiRequest<{ director: TenantUser; auditEntry: GroupAuditEntry }>(
+      `/api/dev/groups/directors/${encodeURIComponent(userId)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      }
+    );
+  },
+
+  resetDevGroupDirectorPassword(
+    userId: string,
+    payload: { newPassword?: string; requirePasswordChange?: boolean } = {}
+  ) {
+    return devApiRequest<{
+      director: TenantUser;
+      oneTimePassword: string;
+      auditEntry: GroupAuditEntry;
+    }>(`/api/dev/groups/directors/${encodeURIComponent(userId)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Centralized Read-Only Group Director Analytics Portal
+  getGroupDirectorAnalytics(groupId?: string) {
+    const query = groupId ? `?groupId=${encodeURIComponent(groupId)}` : '';
+    return apiRequest<GroupDirectorAnalyticsPayload>(`/api/group-director/analytics${query}`);
   },
 
   // Teacher Academics: Schemes of Work, Lesson Plans, Reviews, Visibility & Deadlines

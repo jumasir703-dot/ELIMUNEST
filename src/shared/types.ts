@@ -407,6 +407,7 @@ export function getDoubleStartPeriodsFromSchedule(schedule: BellScheduleRow[]): 
 
 export type UserRole =
   | 'Developer'
+  | 'Group Director'
   | 'Super Admin'
   | 'Admin'
   | 'Registrar'
@@ -450,6 +451,7 @@ const ALL_MODULE_SET = new Set<TenantModulePermission>(ALL_MODULE_IDS);
 
 export const DEFAULT_ROLE_MODULES: Record<UserRole, TenantModulePermission[]> = {
   Developer: [...ALL_MODULE_IDS],
+  'Group Director': [],
   'Super Admin': [...ALL_MODULE_IDS],
   Admin: [...ALL_MODULE_IDS],
   Registrar: ['analytics', 'admissions', 'academics', 'attendance', 'communications'],
@@ -462,6 +464,7 @@ export const DEFAULT_ROLE_MODULES: Record<UserRole, TenantModulePermission[]> = 
 
 export const DEFAULT_ROLE_MODULE_ACCESS: Record<UserRole, TenantModuleAccessMap> = {
   Developer: Object.fromEntries(ALL_MODULE_IDS.map((m) => [m, 'edit'])) as TenantModuleAccessMap,
+  'Group Director': {},
   'Super Admin': Object.fromEntries(ALL_MODULE_IDS.map((m) => [m, 'edit'])) as TenantModuleAccessMap,
   Admin: Object.fromEntries(ALL_MODULE_IDS.map((m) => [m, 'edit'])) as TenantModuleAccessMap,
   Registrar: {
@@ -682,19 +685,28 @@ export function getEffectiveUserModules(
 }
 
 export type TenantStatus = 'Active' | 'Trial' | 'Suspended';
-export type TenantPlan = 'Starter' | 'Growth' | 'Enterprise';
+export type TenantPlan = 'Basic' | 'Standard' | 'Premium';
 export type SubscriptionCycle = 'Monthly' | 'Annual';
 
+export function normalizeTenantPlan(rawPlan?: string | null): TenantPlan {
+  const norm = (rawPlan || '').trim().toLowerCase();
+  if (norm === 'basic' || norm === 'starter') return 'Basic';
+  if (norm === 'standard' || norm === 'growth') return 'Standard';
+  if (norm === 'premium' || norm === 'enterprise') return 'Premium';
+  return 'Standard';
+}
+
 export const DEFAULT_TIER_LEARNER_CAPS: Record<TenantPlan, number> = {
-  Starter: 150,
-  Growth: 600,
-  Enterprise: 2500,
+  Basic: 450,
+  Standard: 700,
+  Premium: 2500,
 };
 
 export const TIER_SUBSCRIPTION_CATALOG: Record<
   TenantPlan,
   {
     audience: string;
+    learnerBand: string;
     defaultCap: number;
     monthlyKes: number;
     annualKes: number;
@@ -702,31 +714,145 @@ export const TIER_SUBSCRIPTION_CATALOG: Record<
     annualUsd: number;
   }
 > = {
-  Starter: {
-    audience: 'Early-stage academies & single-stream campuses',
-    defaultCap: 150,
-    monthlyKes: 12000,
-    annualKes: 120000,
-    monthlyUsd: 95,
-    annualUsd: 950,
+  Basic: {
+    audience: 'Below 450 learners · Early-stage & single-stream schools',
+    learnerBand: 'Below 450 learners',
+    defaultCap: 450,
+    monthlyKes: 4000,
+    annualKes: 45000,
+    monthlyUsd: 32,
+    annualUsd: 350,
   },
-  Growth: {
-    audience: 'Scaling CBC & secondary schools',
-    defaultCap: 600,
-    monthlyKes: 32000,
-    annualKes: 320000,
-    monthlyUsd: 250,
-    annualUsd: 2500,
+  Standard: {
+    audience: '451 – 700 learners · Growing CBC & senior schools',
+    learnerBand: '451 – 700 learners',
+    defaultCap: 700,
+    monthlyKes: 5500,
+    annualKes: 60000,
+    monthlyUsd: 43,
+    annualUsd: 470,
   },
-  Enterprise: {
-    audience: 'Multi-stream & international school networks',
+  Premium: {
+    audience: '701+ learners · Large multi-stream campuses',
+    learnerBand: '701+ learners',
     defaultCap: 2500,
-    monthlyKes: 75000,
-    annualKes: 750000,
-    monthlyUsd: 590,
-    annualUsd: 5900,
+    monthlyKes: 7000,
+    annualKes: 75000,
+    monthlyUsd: 55,
+    annualUsd: 590,
   },
 };
+
+export type AccessPeriodUnit = 'minutes' | 'hours' | 'days' | 'months' | 'years';
+
+export interface TenantSubscriptionPayment {
+  id: string;
+  tenantId: string;
+  amount: number;
+  currency: CurrencyCode;
+  method: PaymentMethod;
+  reference: string;
+  periodLabel: string;
+  paidAt: string;
+  previousExpiresAt?: string;
+  newExpiresAt: string;
+  recordedBy: string;
+  notes?: string;
+}
+
+export function computeAccessExpiryIso(
+  durationValue: number,
+  durationUnit: AccessPeriodUnit,
+  baseDate = new Date()
+): string {
+  const safeVal = Number.isFinite(durationValue) && durationValue > 0 ? durationValue : 1;
+  const d = new Date(baseDate.getTime());
+  switch (durationUnit) {
+    case 'minutes':
+      d.setTime(d.getTime() + safeVal * 60_000);
+      break;
+    case 'hours':
+      d.setTime(d.getTime() + safeVal * 3_600_000);
+      break;
+    case 'days':
+      d.setTime(d.getTime() + safeVal * 86_400_000);
+      break;
+    case 'months':
+      d.setMonth(d.getMonth() + Math.round(safeVal));
+      break;
+    case 'years':
+      d.setFullYear(d.getFullYear() + Math.round(safeVal));
+      break;
+  }
+  return d.toISOString();
+}
+
+export function resolveTenantAccessExpiryMs(
+  tenant: Pick<Tenant, 'accessExpiresAt' | 'renewalDate'>
+): number | null {
+  if (tenant.accessExpiresAt && tenant.accessExpiresAt.trim()) {
+    const parsed = Date.parse(tenant.accessExpiresAt.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (tenant.renewalDate && tenant.renewalDate.trim()) {
+    const raw = tenant.renewalDate.trim();
+    const isoCandidate = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:59.999Z` : raw;
+    const parsed = Date.parse(isoCandidate);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+export function isTenantAccessExpired(
+  tenant: Pick<Tenant, 'accessExpiresAt' | 'renewalDate' | 'autoFreezeOnExpiry'>,
+  nowMs = Date.now()
+): boolean {
+  if (tenant.autoFreezeOnExpiry === false) return false;
+  const expiryMs = resolveTenantAccessExpiryMs(tenant);
+  return expiryMs !== null && nowMs >= expiryMs;
+}
+
+export function formatRemainingAccessPeriod(
+  expiresAtIso: string | undefined,
+  renewalDate?: string,
+  nowMs = Date.now()
+): { expired: boolean; label: string; remainingMs: number | null } {
+  const expiryMs = resolveTenantAccessExpiryMs({
+    accessExpiresAt: expiresAtIso,
+    renewalDate,
+  });
+  if (expiryMs === null) {
+    return { expired: false, label: 'No expiry set', remainingMs: null };
+  }
+  const diff = expiryMs - nowMs;
+  if (diff <= 0) {
+    const overdueMin = Math.max(1, Math.floor(Math.abs(diff) / 60_000));
+    if (overdueMin < 60) {
+      return { expired: true, label: `Expired ${overdueMin}m ago`, remainingMs: diff };
+    }
+    const overdueHrs = Math.floor(overdueMin / 60);
+    if (overdueHrs < 48) {
+      return { expired: true, label: `Expired ${overdueHrs}h ago`, remainingMs: diff };
+    }
+    const overdueDays = Math.floor(overdueHrs / 24);
+    return { expired: true, label: `Expired ${overdueDays}d ago`, remainingMs: diff };
+  }
+  const totalMin = Math.ceil(diff / 60_000);
+  if (totalMin < 60) {
+    return { expired: false, label: `${totalMin}m remaining`, remainingMs: diff };
+  }
+  const totalHrs = Math.floor(totalMin / 60);
+  if (totalHrs < 48) {
+    const remMin = totalMin % 60;
+    return {
+      expired: false,
+      label: remMin > 0 ? `${totalHrs}h ${remMin}m remaining` : `${totalHrs}h remaining`,
+      remainingMs: diff,
+    };
+  }
+  const totalDays = Math.floor(totalHrs / 24);
+  return { expired: false, label: `${totalDays}d remaining`, remainingMs: diff };
+}
 
 export interface TenantBranding {
   primaryColor: string;
@@ -938,6 +1064,13 @@ export interface Tenant {
   learnerCap?: number;
   subscriptionCycle?: SubscriptionCycle;
   renewalDate?: string;
+  accessStartsAt?: string;
+  accessExpiresAt?: string;
+  autoFreezeOnExpiry?: boolean;
+  lastPaymentAt?: string;
+  lastPaymentAmount?: number;
+  lastPaymentReference?: string;
+  paymentHistory?: TenantSubscriptionPayment[];
   suspensionReason?: string;
   suspendedAt?: string;
   suspendedBy?: string;
@@ -1241,13 +1374,22 @@ export type AdminAuditAction =
   | 'UPDATE_RESOURCES'
   | 'DEPROVISION_TENANT'
   | 'UPDATE_SUBSCRIPTION'
+  | 'SUBSCRIPTION_PAYMENT_RESTORE'
+  | 'UPDATE_TENANT_DETAILS'
   | 'KILL_SWITCH_SUSPEND'
   | 'KILL_SWITCH_RESTORE'
   | 'IMPERSONATE_START'
   | 'IMPERSONATE_END'
   | 'RESTORE_DATABASE'
   | 'UPDATE_STATUTORY_RATES'
-  | 'MANAGE_TENANT_ACCOUNT';
+  | 'MANAGE_TENANT_ACCOUNT'
+  | 'CREATE_SCHOOL_GROUP'
+  | 'UPDATE_SCHOOL_GROUP'
+  | 'UPDATE_GROUP_SCHOOLS'
+  | 'INVITE_GROUP_DIRECTOR'
+  | 'ASSIGN_GROUP_DIRECTOR'
+  | 'UPDATE_GROUP_DIRECTOR_ACCESS'
+  | 'UPDATE_GROUP_BILLING';
 
 export interface AdminAuditEntry {
   id: string;
@@ -1258,6 +1400,281 @@ export interface AdminAuditEntry {
   tenantId: string;
   tenantName: string;
   summary: string;
+}
+
+export type SchoolGroupStatus = 'Active' | 'Suspended';
+export type SchoolGroupPaymentStatus = 'Paid' | 'Pending' | 'Overdue';
+
+export interface SchoolGroupPricingConfig {
+  currency: CurrencyCode;
+  billingCycle: SubscriptionCycle;
+  baseFee: number;
+  perSchoolFee: number;
+  perViewerFee: number;
+  paymentStatus: SchoolGroupPaymentStatus;
+  lastBilledAt?: string;
+  nextBillingDate?: string;
+  notes?: string;
+}
+
+export const DEFAULT_SCHOOL_GROUP_PRICING: SchoolGroupPricingConfig = {
+  currency: 'KES',
+  billingCycle: 'Annual',
+  baseFee: 0,
+  perSchoolFee: 15000,
+  perViewerFee: 5000,
+  paymentStatus: 'Paid',
+};
+
+export interface SchoolGroup {
+  id: string;
+  name: string;
+  description?: string;
+  headquarters?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  tenantIds: string[];
+  directorUserIds: string[];
+  pricing: SchoolGroupPricingConfig;
+  status: SchoolGroupStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SchoolGroupFeeBreakdown {
+  schoolCount: number;
+  assignedViewerCount: number;
+  activeViewerCount: number;
+  billableViewerCount: number;
+  currency: CurrencyCode;
+  billingCycle: SubscriptionCycle;
+  baseFee: number;
+  perSchoolFee: number;
+  perViewerFee: number;
+  schoolsSubtotal: number;
+  viewersSubtotal: number;
+  totalFee: number;
+  paymentStatus: SchoolGroupPaymentStatus;
+}
+
+export function computeSchoolGroupFee(
+  group: Pick<SchoolGroup, 'tenantIds' | 'directorUserIds' | 'pricing'>,
+  activeDirectorIds?: ReadonlySet<string>
+): SchoolGroupFeeBreakdown {
+  const pricing = group.pricing || DEFAULT_SCHOOL_GROUP_PRICING;
+  const schoolIds = Array.isArray(group.tenantIds) ? group.tenantIds : [];
+  const dirIds = Array.isArray(group.directorUserIds) ? group.directorUserIds : [];
+  const activeCount = activeDirectorIds
+    ? dirIds.filter((id) => activeDirectorIds.has(id)).length
+    : dirIds.length;
+  const billableViewerCount = activeDirectorIds ? activeCount : dirIds.length;
+  const baseFee = Math.max(0, Math.round(Number(pricing.baseFee) || 0));
+  const perSchoolFee = Math.max(0, Math.round(Number(pricing.perSchoolFee) || 0));
+  const perViewerFee = Math.max(0, Math.round(Number(pricing.perViewerFee) || 0));
+  const schoolsSubtotal = schoolIds.length * perSchoolFee;
+  const viewersSubtotal = billableViewerCount * perViewerFee;
+  const totalFee = baseFee + schoolsSubtotal + viewersSubtotal;
+  return {
+    schoolCount: schoolIds.length,
+    assignedViewerCount: dirIds.length,
+    activeViewerCount: activeCount,
+    billableViewerCount,
+    currency: pricing.currency || 'KES',
+    billingCycle: pricing.billingCycle || 'Annual',
+    baseFee,
+    perSchoolFee,
+    perViewerFee,
+    schoolsSubtotal,
+    viewersSubtotal,
+    totalFee,
+    paymentStatus: pricing.paymentStatus || 'Pending',
+  };
+}
+
+export type GroupAuditAction =
+  | 'GROUP_CREATED'
+  | 'GROUP_UPDATED'
+  | 'GROUP_SCHOOLS_UPDATED'
+  | 'DIRECTOR_INVITED'
+  | 'DIRECTOR_ASSIGNED'
+  | 'DIRECTOR_REMOVED'
+  | 'DIRECTOR_STATUS_CHANGED'
+  | 'DIRECTOR_PASSWORD_RESET'
+  | 'GROUP_BILLING_UPDATED'
+  | 'GROUP_STATUS_CHANGED';
+
+export interface GroupAuditEntry {
+  id: string;
+  timestamp: string;
+  actorId: string;
+  actorEmail: string;
+  actorRole: UserRole;
+  groupId: string;
+  groupName: string;
+  action: GroupAuditAction;
+  summary: string;
+}
+
+export interface DevSchoolGroupSummary {
+  group: SchoolGroup;
+  feeBreakdown: SchoolGroupFeeBreakdown;
+  schools: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    location: string;
+    curriculum: string;
+    status: TenantStatus;
+    plan: TenantPlan;
+    activeLearners: number;
+    learnerCap: number;
+  }>;
+  directors: TenantUser[];
+}
+
+export interface DevSchoolGroupsOverview {
+  groups: DevSchoolGroupSummary[];
+  allDirectors: TenantUser[];
+  availableTenants: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    location: string;
+    curriculum: string;
+    status: TenantStatus;
+    plan: TenantPlan;
+    activeLearners: number;
+    learnerCap: number;
+  }>;
+  auditLogs: GroupAuditEntry[];
+}
+
+export interface GroupSchoolAnalyticsRow {
+  tenantId: string;
+  name: string;
+  slug: string;
+  location: string;
+  curriculum: string;
+  academicYear: string;
+  currentTerm: string;
+  status: TenantStatus;
+  plan: TenantPlan;
+  currency: CurrencyCode;
+  accessExpiresAt?: string;
+  enrollment: {
+    activeLearners: number;
+    totalStudents: number;
+    learnerCap: number;
+    utilizationPct: number;
+    maleCount: number;
+    femaleCount: number;
+    teachersCount: number;
+    nonTeachingCount: number;
+    timetableSlotsCount: number;
+    admissionsTotal: number;
+    admissionsPending: number;
+    admissionsEnrolled: number;
+    gradeBreakdown: Array<{ grade: string; count: number }>;
+  };
+  attendance: {
+    studentTotalRecords: number;
+    studentPresent: number;
+    studentLate: number;
+    studentAbsent: number;
+    studentAttendanceRatePct: number;
+    staffTotalRecords: number;
+    staffPresent: number;
+    staffLate: number;
+    staffAbsent: number;
+    staffAttendanceRatePct: number;
+  };
+  performance: {
+    examCyclesCount: number;
+    publishedCyclesCount: number;
+    examResultsCount: number;
+    meanScorePct: number;
+    masteryDistribution: {
+      EE: number;
+      ME: number;
+      AE: number;
+      BE: number;
+    };
+    subjectMeans: Array<{ subject: string; meanPct: number; entries: number }>;
+    gradeMeans: Array<{ grade: string; meanPct: number; entries: number }>;
+  };
+  finance: {
+    totalBilled: number;
+    totalCollected: number;
+    totalOutstanding: number;
+    collectionRatePct: number;
+    waiversTotal: number;
+    creditNotesTotal: number;
+    expensesTotal: number;
+    netPosition: number;
+  };
+}
+
+export interface GroupConsolidatedAnalytics {
+  schoolCount: number;
+  activeSchools: number;
+  trialSchools: number;
+  suspendedSchools: number;
+  totalActiveLearners: number;
+  totalStudents: number;
+  totalLearnerCap: number;
+  utilizationPct: number;
+  totalTeachers: number;
+  totalNonTeachingStaff: number;
+  totalAdmissionsPending: number;
+  totalAdmissionsEnrolled: number;
+  studentTotalRecords: number;
+  studentAttendanceRatePct: number;
+  staffTotalRecords: number;
+  staffAttendanceRatePct: number;
+  totalExamCycles: number;
+  publishedExamCycles: number;
+  totalExamResults: number;
+  meanScorePct: number;
+  masteryDistribution: {
+    EE: number;
+    ME: number;
+    AE: number;
+    BE: number;
+  };
+  topSubjects: Array<{ subject: string; meanPct: number; entries: number }>;
+  primaryCurrency: CurrencyCode;
+  totalBilled: number;
+  totalCollected: number;
+  totalOutstanding: number;
+  collectionRatePct: number;
+  totalWaivers: number;
+  totalCreditNotes: number;
+  totalExpenses: number;
+  netPosition: number;
+}
+
+export interface GroupDirectorGroupDescriptor {
+  id: string;
+  name: string;
+  description?: string;
+  headquarters?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  status: SchoolGroupStatus;
+  schoolCount: number;
+  activeViewerCount: number;
+  feeBreakdown: SchoolGroupFeeBreakdown;
+  updatedAt: string;
+}
+
+export interface GroupDirectorAnalyticsPayload {
+  generatedAt: string;
+  readOnly: true;
+  director: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role' | 'status' | 'lastLoginAt'>;
+  assignedGroups: GroupDirectorGroupDescriptor[];
+  selectedGroup: GroupDirectorGroupDescriptor | null;
+  consolidated: GroupConsolidatedAnalytics | null;
+  schools: GroupSchoolAnalyticsRow[];
 }
 
 export interface DevCollectionStorageStat {

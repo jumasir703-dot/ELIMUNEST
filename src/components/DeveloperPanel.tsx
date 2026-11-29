@@ -7,24 +7,29 @@ import {
   Building2,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
+  CreditCard,
   Database,
   Download,
   Eye,
   EyeOff,
+  History,
   KeyRound,
   Landmark,
   Layers,
   Lock,
   LogOut,
   Moon,
+  Network,
+  Pencil,
   Plus,
   Power,
   RefreshCw,
   Save,
+  Search,
   Server,
   ShieldAlert,
-  ShieldCheck,
   Sliders,
   Sun,
   Terminal,
@@ -32,24 +37,36 @@ import {
   UserCheck,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { isDeveloperRoleClient, saasApi } from '../lib/api';
 import { getContrastForeground, getTenantInitials, normalizeHex } from '../lib/theme';
 import {
+  computeAccessExpiryIso,
+  computeSchoolGroupFee,
+  DEFAULT_SCHOOL_GROUP_PRICING,
   DEFAULT_TIER_LEARNER_CAPS,
   deriveSchoolEmailDomain,
+  formatRemainingAccessPeriod,
+  isTenantAccessExpired,
   sanitizeSchoolEmailDomain,
   suggestNameEmailLocalPart,
   TENANT_THEME_PRESETS,
   TIER_SUBSCRIPTION_CATALOG,
+  type AccessPeriodUnit,
   type AdminAuditEntry,
   type AuthSessionInfo,
   type CurrencyCode,
   type DevImpersonationTarget,
   type DevPlatformTelemetry,
+  type DevSchoolGroupsOverview,
+  type DevSchoolGroupSummary,
   type DevTenantTelemetryRow,
   type PayeBand,
+  type PaymentMethod,
   type PayrollStatutoryRateSchedule,
+  type SchoolGroupPaymentStatus,
+  type SchoolGroupStatus,
   type SubscriptionCycle,
   type TenantPlan,
   type TenantStatus,
@@ -62,6 +79,7 @@ export type DevRouteSection =
   | 'telemetry'
   | 'onboarding'
   | 'subscriptions'
+  | 'groups'
   | 'impersonation'
   | 'statutory-rates';
 
@@ -108,6 +126,13 @@ const DEV_SECTIONS: Array<{
     icon: Layers,
   },
   {
+    id: 'groups',
+    path: '/dev/groups',
+    label: 'School Groups & Directors',
+    shortLabel: 'School Groups',
+    icon: Network,
+  },
+  {
     id: 'impersonation',
     path: '/dev/impersonation',
     label: 'Safe Impersonation',
@@ -152,6 +177,30 @@ function formatTimestamp(iso?: string): string {
   });
 }
 
+function toDatetimeLocalValue(iso?: string, fallbackRenewalDate?: string): string {
+  let targetMs: number | null = null;
+  if (iso && iso.trim()) {
+    const parsed = Date.parse(iso.trim());
+    if (Number.isFinite(parsed)) targetMs = parsed;
+  }
+  if (targetMs === null && fallbackRenewalDate && fallbackRenewalDate.trim()) {
+    const raw = fallbackRenewalDate.trim();
+    const parsed = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:59.000Z` : raw);
+    if (Number.isFinite(parsed)) targetMs = parsed;
+  }
+  if (targetMs === null) return '';
+  const d = new Date(targetMs);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fromDatetimeLocalValue(val: string): string | undefined {
+  if (!val || !val.trim()) return undefined;
+  const d = new Date(val.trim());
+  if (Number.isNaN(d.getTime())) return undefined;
+  return d.toISOString();
+}
+
 export function DeveloperPanel({
   section,
   onSelectSection,
@@ -182,8 +231,8 @@ export function DeveloperPanel({
   const [obLocation, setObLocation] = useState('Nairobi, KE');
   const [obCurriculum, setObCurriculum] = useState('Kenyan CBC (Playgroup – Grade 12)');
   const [obCurrency, setObCurrency] = useState<CurrencyCode>('KES');
-  const [obPlan, setObPlan] = useState<TenantPlan>('Growth');
-  const [obCap, setObCap] = useState<number>(DEFAULT_TIER_LEARNER_CAPS.Growth);
+  const [obPlan, setObPlan] = useState<TenantPlan>('Standard');
+  const [obCap, setObCap] = useState<number>(DEFAULT_TIER_LEARNER_CAPS.Standard);
   const [obCapEdited, setObCapEdited] = useState(false);
   const [obCycle, setObCycle] = useState<SubscriptionCycle>('Annual');
   const [obStatus, setObStatus] = useState<TenantStatus>('Active');
@@ -198,6 +247,13 @@ export function DeveloperPanel({
   const [obContactPhone, setObContactPhone] = useState('');
   const [obContactEmail, setObContactEmail] = useState('');
   const [obPostalAddress, setObPostalAddress] = useState('');
+  const [obAccessMode, setObAccessMode] = useState<'duration' | 'datetime'>('duration');
+  const [obAccessDurationValue, setObAccessDurationValue] = useState<number>(30);
+  const [obAccessDurationUnit, setObAccessDurationUnit] = useState<AccessPeriodUnit>('days');
+  const [obAccessExpiresLocal, setObAccessExpiresLocal] = useState<string>(() =>
+    toDatetimeLocalValue(computeAccessExpiryIso(30, 'days'))
+  );
+  const [obAutoFreeze, setObAutoFreeze] = useState<boolean>(true);
   const [obSubmitting, setObSubmitting] = useState(false);
   const [copiedOtp, setCopiedOtp] = useState(false);
   const [lastProvisioned, setLastProvisioned] = useState<{
@@ -209,15 +265,35 @@ export function DeveloperPanel({
     mustChangePassword: boolean;
     plan: TenantPlan;
     learnerCap: number;
+    accessExpiresAt?: string;
+    autoFreezeOnExpiry?: boolean;
   } | null>(null);
 
   // Module 2: Subscriptions, Kill Switch & Tenant Accounts state
   const [selectedSubTenantId, setSelectedSubTenantId] = useState<string>('');
-  const [editPlan, setEditPlan] = useState<TenantPlan>('Growth');
-  const [editCap, setEditCap] = useState<number>(600);
+  const [editDetailsName, setEditDetailsName] = useState('');
+  const [editDetailsLocation, setEditDetailsLocation] = useState('');
+  const [editDetailsContactEmail, setEditDetailsContactEmail] = useState('');
+  const [editDetailsContactPhone, setEditDetailsContactPhone] = useState('');
+  const [editDetailsPostalAddress, setEditDetailsPostalAddress] = useState('');
+  const [detailsSaving, setDetailsSaving] = useState(false);
+  const [renameModalTenant, setRenameModalTenant] = useState<DevTenantTelemetryRow | null>(null);
+  const [renameModalValue, setRenameModalValue] = useState('');
+  const [renameModalSaving, setRenameModalSaving] = useState(false);
+  const [editPlan, setEditPlan] = useState<TenantPlan>('Standard');
+  const [editCap, setEditCap] = useState<number>(DEFAULT_TIER_LEARNER_CAPS.Standard);
   const [editCycle, setEditCycle] = useState<SubscriptionCycle>('Annual');
-  const [editRenewalDate, setEditRenewalDate] = useState('2027-08-31');
+  const [editAccessExpiresLocal, setEditAccessExpiresLocal] = useState('');
+  const [editAutoFreeze, setEditAutoFreeze] = useState(true);
   const [subSaving, setSubSaving] = useState(false);
+  const [payAmount, setPayAmount] = useState<number>(TIER_SUBSCRIPTION_CATALOG.Standard.annualKes);
+  const [payCurrency, setPayCurrency] = useState<CurrencyCode>('KES');
+  const [payMethod, setPayMethod] = useState<PaymentMethod>('Mobile Money');
+  const [payReference, setPayReference] = useState('');
+  const [payDurationValue, setPayDurationValue] = useState<number>(1);
+  const [payDurationUnit, setPayDurationUnit] = useState<AccessPeriodUnit>('years');
+  const [payNotes, setPayNotes] = useState('');
+  const [paySubmitting, setPaySubmitting] = useState(false);
   const [killReason, setKillReason] = useState('');
   const [confirmKillTenantId, setConfirmKillTenantId] = useState<string | null>(null);
   const [tenantAccounts, setTenantAccounts] = useState<TenantUser[]>([]);
@@ -282,6 +358,71 @@ export function DeveloperPanel({
   ]);
   const [statSaving, setStatSaving] = useState(false);
 
+  // Module 4: School Groups & Group Directors
+  const [groupsOverview, setGroupsOverview] = useState<DevSchoolGroupsOverview | null>(null);
+  const [selectedGroupId, setSelectedGroupId] = useState<string>('');
+  const [groupListSearch, setGroupListSearch] = useState('');
+  const [showCreateGroupForm, setShowCreateGroupForm] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupHq, setNewGroupHq] = useState('');
+  const [newGroupDesc, setNewGroupDesc] = useState('');
+  const [newGroupEmail, setNewGroupEmail] = useState('');
+  const [newGroupPhone, setNewGroupPhone] = useState('');
+  const [newGroupStatus, setNewGroupStatus] = useState<SchoolGroupStatus>('Active');
+  const [newGroupCurrency, setNewGroupCurrency] = useState<CurrencyCode>('KES');
+  const [newGroupCycle, setNewGroupCycle] = useState<SubscriptionCycle>('Annual');
+  const [newGroupBaseFee, setNewGroupBaseFee] = useState<number>(DEFAULT_SCHOOL_GROUP_PRICING.baseFee);
+  const [newGroupPerSchoolFee, setNewGroupPerSchoolFee] = useState<number>(
+    DEFAULT_SCHOOL_GROUP_PRICING.perSchoolFee
+  );
+  const [newGroupPerViewerFee, setNewGroupPerViewerFee] = useState<number>(
+    DEFAULT_SCHOOL_GROUP_PRICING.perViewerFee
+  );
+  const [newGroupPaymentStatus, setNewGroupPaymentStatus] =
+    useState<SchoolGroupPaymentStatus>('Paid');
+  const [newGroupTenantIds, setNewGroupTenantIds] = useState<string[]>([]);
+  const [creatingGroup, setCreatingGroup] = useState(false);
+
+  // Selected group edit states
+  const [grpEditName, setGrpEditName] = useState('');
+  const [grpEditHq, setGrpEditHq] = useState('');
+  const [grpEditDesc, setGrpEditDesc] = useState('');
+  const [grpEditEmail, setGrpEditEmail] = useState('');
+  const [grpEditPhone, setGrpEditPhone] = useState('');
+  const [grpEditStatus, setGrpEditStatus] = useState<SchoolGroupStatus>('Active');
+  const [grpEditCurrency, setGrpEditCurrency] = useState<CurrencyCode>('KES');
+  const [grpEditCycle, setGrpEditCycle] = useState<SubscriptionCycle>('Annual');
+  const [grpEditBaseFee, setGrpEditBaseFee] = useState<number>(0);
+  const [grpEditPerSchoolFee, setGrpEditPerSchoolFee] = useState<number>(15000);
+  const [grpEditPerViewerFee, setGrpEditPerViewerFee] = useState<number>(5000);
+  const [grpEditPaymentStatus, setGrpEditPaymentStatus] =
+    useState<SchoolGroupPaymentStatus>('Paid');
+  const [grpEditNextBillingDate, setGrpEditNextBillingDate] = useState('');
+  const [grpEditNotes, setGrpEditNotes] = useState('');
+  const [savingGroupMeta, setSavingGroupMeta] = useState(false);
+
+  // Selected group school membership & director invite states
+  const [grpTenantSearch, setGrpTenantSearch] = useState('');
+  const [grpDraftTenantIds, setGrpDraftTenantIds] = useState<string[]>([]);
+  const [savingGroupTenants, setSavingGroupTenants] = useState(false);
+  const [dirInviteName, setDirInviteName] = useState('');
+  const [dirInviteEmail, setDirInviteEmail] = useState('');
+  const [dirInvitePhone, setDirInvitePhone] = useState('');
+  const [dirInvitePassword, setDirInvitePassword] = useState('');
+  const [dirInviteRequireOtp, setDirInviteRequireOtp] = useState(true);
+  const [invitingDirector, setInvitingDirector] = useState(false);
+  const [assignExistingDirectorId, setAssignExistingDirectorId] = useState('');
+  const [assigningDirector, setAssigningDirector] = useState(false);
+  const [directorBusyId, setDirectorBusyId] = useState<string | null>(null);
+  const [issuedDirectorCred, setIssuedDirectorCred] = useState<{
+    fullName: string;
+    email: string;
+    password: string;
+    mustChangePassword: boolean;
+  } | null>(null);
+  const [groupAuditSearch, setGroupAuditSearch] = useState('');
+  const [groupAuditScopeSelectedOnly, setGroupAuditScopeSelectedOnly] = useState(false);
+
   const isAuthorizedDeveloper = Boolean(
     authSession && !authSession.impersonator && isDeveloperRoleClient(authSession.user.role)
   );
@@ -332,16 +473,18 @@ export function DeveloperPanel({
     setLoading(true);
     setLoadError(null);
     try {
-      const [telRes, targetRes, logRes, statRes] = await Promise.all([
+      const [telRes, targetRes, logRes, statRes, groupsRes] = await Promise.all([
         saasApi.getDevTelemetry(),
         saasApi.getDevImpersonationTargets(),
         saasApi.getDevAuditLogs(80),
         saasApi.getDevStatutoryRates(),
+        saasApi.listDevSchoolGroups(),
       ]);
       setTelemetry(telRes.telemetry);
       setTargets(targetRes.targets);
       setAuditLogs(logRes.logs);
       setStatutorySchedules(statRes.schedules);
+      setGroupsOverview(groupsRes);
       if (statRes.schedules.length > 0) {
         loadStatutoryScheduleIntoForm(statRes.schedules[0]);
       }
@@ -359,6 +502,15 @@ export function DeveloperPanel({
             ? prev
             : targetRes.targets[0].tenantId
         );
+      }
+      if (groupsRes.groups.length > 0) {
+        setSelectedGroupId((prev) =>
+          prev && groupsRes.groups.some((g) => g.group.id === prev)
+            ? prev
+            : groupsRes.groups[0].group.id
+        );
+      } else {
+        setSelectedGroupId('');
       }
     } catch (err) {
       setLoadError(
@@ -380,11 +532,37 @@ export function DeveloperPanel({
 
   useEffect(() => {
     if (!selectedSubRow) return;
-    setEditPlan(selectedSubRow.tenant.plan);
+    const t = selectedSubRow.tenant;
+    const cycle = t.subscriptionCycle || 'Annual';
+    const currency = t.currency || 'KES';
+    const catalog = TIER_SUBSCRIPTION_CATALOG[t.plan] || TIER_SUBSCRIPTION_CATALOG.Standard;
+    const defaultFee =
+      currency === 'USD'
+        ? cycle === 'Monthly'
+          ? catalog.monthlyUsd
+          : catalog.annualUsd
+        : cycle === 'Monthly'
+        ? catalog.monthlyKes
+        : catalog.annualKes;
+    setEditDetailsName(t.name);
+    setEditDetailsLocation(t.location || '');
+    setEditDetailsContactEmail(t.contactEmail || '');
+    setEditDetailsContactPhone(t.contactPhone || '');
+    setEditDetailsPostalAddress(t.postalAddress || '');
+    setEditPlan(t.plan);
     setEditCap(selectedSubRow.learnerCap);
-    setEditCycle(selectedSubRow.tenant.subscriptionCycle || 'Annual');
-    setEditRenewalDate(selectedSubRow.tenant.renewalDate || '2027-08-31');
-    setKillReason(selectedSubRow.tenant.suspensionReason || '');
+    setEditCycle(cycle);
+    setEditAccessExpiresLocal(
+      toDatetimeLocalValue(t.accessExpiresAt, t.renewalDate || '2027-08-31')
+    );
+    setEditAutoFreeze(t.autoFreezeOnExpiry !== false);
+    setPayCurrency(currency);
+    setPayAmount(defaultFee);
+    setPayDurationValue(cycle === 'Monthly' ? 30 : 1);
+    setPayDurationUnit(cycle === 'Monthly' ? 'days' : 'years');
+    setPayReference('');
+    setPayNotes('');
+    setKillReason(t.suspensionReason || '');
     setConfirmKillTenantId(null);
     setIssuedAccountCred(null);
     setResetCustomPassword('');
@@ -471,6 +649,15 @@ export function DeveloperPanel({
     setObSubmitting(true);
     setCopiedOtp(false);
     try {
+      let resolvedExpiresIso: string | undefined;
+      if (obAccessMode === 'datetime') {
+        resolvedExpiresIso = fromDatetimeLocalValue(obAccessExpiresLocal);
+        if (!resolvedExpiresIso) {
+          onNotify('Specify a valid access expiry date & time.', 'error');
+          setObSubmitting(false);
+          return;
+        }
+      }
       const cleanDomain = sanitizeSchoolEmailDomain(obDomain);
       const localPart = obAdminLocal.trim().toLowerCase().replace(/@.*$/, '');
       const res = await saasApi.devOnboardTenant({
@@ -486,6 +673,13 @@ export function DeveloperPanel({
         status: obStatus,
         learnerCap: Number(obCap) || DEFAULT_TIER_LEARNER_CAPS[obPlan],
         subscriptionCycle: obCycle,
+        ...(obAccessMode === 'datetime' && resolvedExpiresIso
+          ? { accessExpiresAt: resolvedExpiresIso }
+          : {
+              accessDurationValue: Math.max(1, Number(obAccessDurationValue) || 30),
+              accessDurationUnit: obAccessDurationUnit,
+            }),
+        autoFreezeOnExpiry: obAutoFreeze,
         branding: {
           primaryColor: obPrimaryColor,
           accentColor: obAccentColor,
@@ -505,6 +699,8 @@ export function DeveloperPanel({
         mustChangePassword: res.adminUser.mustChangePassword !== false,
         plan: res.tenant.plan,
         learnerCap: res.tenant.learnerCap || DEFAULT_TIER_LEARNER_CAPS[res.tenant.plan],
+        accessExpiresAt: res.tenant.accessExpiresAt,
+        autoFreezeOnExpiry: res.tenant.autoFreezeOnExpiry !== false,
       });
       setObName('');
       setObDomain('');
@@ -619,19 +815,78 @@ export function DeveloperPanel({
     }
   }
 
+  async function handleSaveTenantDetails(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedSubRow) return;
+    const trimmedName = editDetailsName.trim();
+    if (trimmedName.length < 2) {
+      onNotify('School tenant name must be at least 2 characters.', 'error');
+      return;
+    }
+    setDetailsSaving(true);
+    try {
+      const res = await saasApi.devUpdateTenantDetails(selectedSubRow.tenant.id, {
+        name: trimmedName,
+        location: editDetailsLocation.trim(),
+        contactEmail: editDetailsContactEmail.trim(),
+        contactPhone: editDetailsContactPhone.trim(),
+        postalAddress: editDetailsPostalAddress.trim(),
+      });
+      onNotify(`Saved school details for ${res.tenant.name}`, 'success');
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to update school tenant details.',
+        'error'
+      );
+    } finally {
+      setDetailsSaving(false);
+    }
+  }
+
+  async function handleSaveRenameModal(e: React.FormEvent) {
+    e.preventDefault();
+    if (!renameModalTenant) return;
+    const trimmedName = renameModalValue.trim();
+    if (trimmedName.length < 2) {
+      onNotify('School tenant name must be at least 2 characters.', 'error');
+      return;
+    }
+    setRenameModalSaving(true);
+    try {
+      const res = await saasApi.devUpdateTenantDetails(renameModalTenant.tenant.id, {
+        name: trimmedName,
+      });
+      onNotify(`Renamed school tenant to ${res.tenant.name}`, 'success');
+      setRenameModalTenant(null);
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to rename school tenant.', 'error');
+    } finally {
+      setRenameModalSaving(false);
+    }
+  }
+
   async function handleSaveSubscription(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedSubRow) return;
+    const accessExpiresIso = fromDatetimeLocalValue(editAccessExpiresLocal);
+    if (!accessExpiresIso) {
+      onNotify('Enter a valid access expiry date & time.', 'error');
+      return;
+    }
     setSubSaving(true);
     try {
       await saasApi.devUpdateSubscription(selectedSubRow.tenant.id, {
         plan: editPlan,
         learnerCap: Number(editCap),
         subscriptionCycle: editCycle,
-        renewalDate: editRenewalDate,
+        renewalDate: accessExpiresIso.slice(0, 10),
+        accessExpiresAt: accessExpiresIso,
+        autoFreezeOnExpiry: editAutoFreeze,
       });
       onNotify(
-        `Updated ${selectedSubRow.tenant.name} tier (${editPlan}) & learner cap (${editCap})`,
+        `Updated ${selectedSubRow.tenant.name} lifecycle & access expiry`,
         'success'
       );
       await loadControlPlaneData();
@@ -639,6 +894,55 @@ export function DeveloperPanel({
       onNotify(err instanceof Error ? err.message : 'Unable to update subscription.', 'error');
     } finally {
       setSubSaving(false);
+    }
+  }
+
+  function extendEditAccessPeriod(val: number, unit: AccessPeriodUnit) {
+    const currentMs = fromDatetimeLocalValue(editAccessExpiresLocal)
+      ? Date.parse(fromDatetimeLocalValue(editAccessExpiresLocal)!)
+      : 0;
+    const baseMs = Math.max(Date.now(), currentMs);
+    const nextIso = computeAccessExpiryIso(val, unit, new Date(baseMs));
+    setEditAccessExpiresLocal(toDatetimeLocalValue(nextIso));
+  }
+
+  async function handleRecordSubscriptionPayment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedSubRow) return;
+    const amountNum = Number(payAmount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      onNotify('Payment amount must be greater than zero.', 'error');
+      return;
+    }
+    if (!payReference.trim()) {
+      onNotify('Enter a valid payment reference (e.g. M-Pesa receipt or bank ref).', 'error');
+      return;
+    }
+    setPaySubmitting(true);
+    try {
+      const res = await saasApi.devRecordSubscriptionPayment(selectedSubRow.tenant.id, {
+        amount: amountNum,
+        currency: payCurrency,
+        method: payMethod,
+        reference: payReference.trim(),
+        durationValue: Math.max(1, Number(payDurationValue) || 1),
+        durationUnit: payDurationUnit,
+        notes: payNotes.trim() || undefined,
+      });
+      setPayReference('');
+      setPayNotes('');
+      onNotify(
+        `Payment ${res.payment.reference} recorded · ${res.tenant.name} access active until ${formatTimestamp(res.tenant.accessExpiresAt)}`,
+        'success'
+      );
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Failed to record subscription payment.',
+        'error'
+      );
+    } finally {
+      setPaySubmitting(false);
     }
   }
 
@@ -688,17 +992,16 @@ export function DeveloperPanel({
   async function handleExportDatabaseSnapshot() {
     setDbBackupBusy(true);
     try {
-      const snapshot = await saasApi.devExportDatabase();
-      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+      const { blob, fileName } = await saasApi.devExportDatabaseGz();
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = snapshot.fileName || `elimunest-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      link.download = fileName;
       document.body.appendChild(link);
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      onNotify('Downloaded full platform database snapshot (.json).', 'success');
+      onNotify(`Downloaded compressed platform snapshot (${fileName}).`, 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Database export failed.', 'error');
     } finally {
@@ -712,9 +1015,7 @@ export function DeveloperPanel({
     if (!file) return;
     setDbBackupBusy(true);
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      const res = await saasApi.devRestoreDatabase(parsed);
+      const res = await saasApi.devRestoreDatabaseFile(file);
       onNotify(
         `Restored ${res.restoredTenants} tenants, ${res.restoredUsers} accounts, and ${res.restoredStudents} learners.`,
         'success'
@@ -768,6 +1069,350 @@ export function DeveloperPanel({
       onNotify(err instanceof Error ? err.message : 'Failed to save statutory schedule.', 'error');
     } finally {
       setStatSaving(false);
+    }
+  }
+
+  const selectedGroupSummary: DevSchoolGroupSummary | undefined = useMemo(
+    () => groupsOverview?.groups.find((g) => g.group.id === selectedGroupId),
+    [groupsOverview, selectedGroupId]
+  );
+
+  useEffect(() => {
+    if (!selectedGroupSummary) return;
+    const g = selectedGroupSummary.group;
+    setGrpEditName(g.name);
+    setGrpEditHq(g.headquarters || '');
+    setGrpEditDesc(g.description || '');
+    setGrpEditEmail(g.contactEmail || '');
+    setGrpEditPhone(g.contactPhone || '');
+    setGrpEditStatus(g.status);
+    setGrpEditCurrency(g.pricing.currency || 'KES');
+    setGrpEditCycle(g.pricing.billingCycle || 'Annual');
+    setGrpEditBaseFee(Number(g.pricing.baseFee || 0));
+    setGrpEditPerSchoolFee(Number(g.pricing.perSchoolFee || 0));
+    setGrpEditPerViewerFee(Number(g.pricing.perViewerFee || 0));
+    setGrpEditPaymentStatus(g.pricing.paymentStatus || 'Paid');
+    setGrpEditNextBillingDate(g.pricing.nextBillingDate || '');
+    setGrpEditNotes(g.pricing.notes || '');
+    setGrpDraftTenantIds(g.tenantIds || []);
+    setAssignExistingDirectorId('');
+    setIssuedDirectorCred(null);
+  }, [selectedGroupSummary]);
+
+  const filteredGroupsList = useMemo(() => {
+    const items = groupsOverview?.groups || [];
+    const q = groupListSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.group.name.toLowerCase().includes(q) ||
+        (item.group.headquarters || '').toLowerCase().includes(q) ||
+        item.schools.some((s) => s.name.toLowerCase().includes(q))
+    );
+  }, [groupsOverview, groupListSearch]);
+
+  const filteredGroupAvailableTenants = useMemo(() => {
+    const items = groupsOverview?.availableTenants || [];
+    const q = grpTenantSearch.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.location.toLowerCase().includes(q) ||
+        t.plan.toLowerCase().includes(q)
+    );
+  }, [groupsOverview, grpTenantSearch]);
+
+  const unassignedDirectorsForSelected = useMemo(() => {
+    if (!groupsOverview) return [];
+    const assignedIds = new Set(selectedGroupSummary?.group.directorUserIds || []);
+    return groupsOverview.allDirectors.filter((d) => !assignedIds.has(d.id));
+  }, [groupsOverview, selectedGroupSummary]);
+
+  const filteredGroupAuditLogs = useMemo(() => {
+    const logs = groupsOverview?.auditLogs || [];
+    const q = groupAuditSearch.trim().toLowerCase();
+    return logs.filter((entry) => {
+      if (groupAuditScopeSelectedOnly && selectedGroupId && entry.groupId !== selectedGroupId) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        entry.groupName.toLowerCase().includes(q) ||
+        entry.summary.toLowerCase().includes(q) ||
+        entry.actorEmail.toLowerCase().includes(q) ||
+        entry.action.toLowerCase().includes(q)
+      );
+    });
+  }, [groupsOverview, groupAuditSearch, groupAuditScopeSelectedOnly, selectedGroupId]);
+
+  const groupTenantSelectionChanged = useMemo(() => {
+    if (!selectedGroupSummary) return false;
+    const saved = selectedGroupSummary.group.tenantIds;
+    if (saved.length !== grpDraftTenantIds.length) return true;
+    const savedSet = new Set(saved);
+    return grpDraftTenantIds.some((id) => !savedSet.has(id));
+  }, [selectedGroupSummary, grpDraftTenantIds]);
+
+  const liveDraftGroupFee = useMemo(() => {
+    if (!selectedGroupSummary) return null;
+    const activeIds = new Set(
+      selectedGroupSummary.directors.filter((d) => d.status === 'Active').map((d) => d.id)
+    );
+    return computeSchoolGroupFee(
+      {
+        tenantIds: grpDraftTenantIds,
+        directorUserIds: selectedGroupSummary.group.directorUserIds,
+        pricing: {
+          currency: grpEditCurrency,
+          billingCycle: grpEditCycle,
+          baseFee: grpEditBaseFee,
+          perSchoolFee: grpEditPerSchoolFee,
+          perViewerFee: grpEditPerViewerFee,
+          paymentStatus: grpEditPaymentStatus,
+        },
+      },
+      activeIds
+    );
+  }, [
+    selectedGroupSummary,
+    grpDraftTenantIds,
+    grpEditCurrency,
+    grpEditCycle,
+    grpEditBaseFee,
+    grpEditPerSchoolFee,
+    grpEditPerViewerFee,
+    grpEditPaymentStatus,
+  ]);
+
+  async function handleCreateSchoolGroup(e: React.FormEvent) {
+    e.preventDefault();
+    if (newGroupName.trim().length < 2) {
+      onNotify('School group name must be at least 2 characters.', 'error');
+      return;
+    }
+    setCreatingGroup(true);
+    try {
+      const res = await saasApi.createDevSchoolGroup({
+        name: newGroupName.trim(),
+        headquarters: newGroupHq.trim() || undefined,
+        description: newGroupDesc.trim() || undefined,
+        contactEmail: newGroupEmail.trim() || undefined,
+        contactPhone: newGroupPhone.trim() || undefined,
+        status: newGroupStatus,
+        tenantIds: newGroupTenantIds,
+        pricing: {
+          currency: newGroupCurrency,
+          billingCycle: newGroupCycle,
+          baseFee: Number(newGroupBaseFee) || 0,
+          perSchoolFee: Number(newGroupPerSchoolFee) || 0,
+          perViewerFee: Number(newGroupPerViewerFee) || 0,
+          paymentStatus: newGroupPaymentStatus,
+        },
+      });
+      onNotify(`Created school group "${res.summary.group.name}"`, 'success');
+      setShowCreateGroupForm(false);
+      setNewGroupName('');
+      setNewGroupHq('');
+      setNewGroupDesc('');
+      setNewGroupEmail('');
+      setNewGroupPhone('');
+      setNewGroupTenantIds([]);
+      setSelectedGroupId(res.summary.group.id);
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to create school group.', 'error');
+    } finally {
+      setCreatingGroup(false);
+    }
+  }
+
+  async function handleSaveGroupMeta(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedGroupSummary) return;
+    if (grpEditName.trim().length < 2) {
+      onNotify('School group name must be at least 2 characters.', 'error');
+      return;
+    }
+    setSavingGroupMeta(true);
+    try {
+      const res = await saasApi.updateDevSchoolGroup(selectedGroupSummary.group.id, {
+        name: grpEditName.trim(),
+        headquarters: grpEditHq.trim(),
+        description: grpEditDesc.trim(),
+        contactEmail: grpEditEmail.trim(),
+        contactPhone: grpEditPhone.trim(),
+        status: grpEditStatus,
+        pricing: {
+          currency: grpEditCurrency,
+          billingCycle: grpEditCycle,
+          baseFee: Math.max(0, Number(grpEditBaseFee) || 0),
+          perSchoolFee: Math.max(0, Number(grpEditPerSchoolFee) || 0),
+          perViewerFee: Math.max(0, Number(grpEditPerViewerFee) || 0),
+          paymentStatus: grpEditPaymentStatus,
+          nextBillingDate: grpEditNextBillingDate.trim() || undefined,
+          notes: grpEditNotes.trim() || undefined,
+        },
+      });
+      onNotify(`Updated "${res.summary.group.name}" details & billing configuration.`, 'success');
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to update school group.', 'error');
+    } finally {
+      setSavingGroupMeta(false);
+    }
+  }
+
+  async function handleSaveGroupTenants() {
+    if (!selectedGroupSummary) return;
+    setSavingGroupTenants(true);
+    try {
+      const res = await saasApi.setDevSchoolGroupTenants(
+        selectedGroupSummary.group.id,
+        grpDraftTenantIds
+      );
+      onNotify(
+        `Updated school assignments for "${res.summary.group.name}" (${res.summary.schools.length} schools).`,
+        'success'
+      );
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to update group school assignments.',
+        'error'
+      );
+    } finally {
+      setSavingGroupTenants(false);
+    }
+  }
+
+  async function handleInviteGroupDirector(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedGroupSummary) return;
+    if (dirInvitePassword.trim()) {
+      const err = validatePasswordStrength(dirInvitePassword.trim());
+      if (err) {
+        onNotify(err, 'error');
+        return;
+      }
+    }
+    setInvitingDirector(true);
+    try {
+      const res = await saasApi.inviteDevGroupDirector(selectedGroupSummary.group.id, {
+        fullName: dirInviteName.trim(),
+        email: dirInviteEmail.trim(),
+        phone: dirInvitePhone.trim() || undefined,
+        password: dirInvitePassword.trim() || undefined,
+        requirePasswordChange: dirInviteRequireOtp,
+      });
+      setIssuedDirectorCred({
+        fullName: res.director.fullName,
+        email: res.director.email,
+        password: res.oneTimePassword,
+        mustChangePassword: Boolean(res.director.mustChangePassword),
+      });
+      setDirInviteName('');
+      setDirInviteEmail('');
+      setDirInvitePhone('');
+      setDirInvitePassword('');
+      onNotify(
+        `Invited Group Director ${res.director.email} to ${res.summary.group.name}.`,
+        'success'
+      );
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to invite Group Director.', 'error');
+    } finally {
+      setInvitingDirector(false);
+    }
+  }
+
+  async function handleAssignExistingDirector() {
+    if (!selectedGroupSummary || !assignExistingDirectorId) return;
+    setAssigningDirector(true);
+    try {
+      const nextIds = Array.from(
+        new Set([...selectedGroupSummary.group.directorUserIds, assignExistingDirectorId])
+      );
+      const res = await saasApi.setDevSchoolGroupDirectors(
+        selectedGroupSummary.group.id,
+        nextIds
+      );
+      onNotify(`Assigned Group Director to "${res.summary.group.name}".`, 'success');
+      setAssignExistingDirectorId('');
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to assign Group Director to group.',
+        'error'
+      );
+    } finally {
+      setAssigningDirector(false);
+    }
+  }
+
+  async function handleRemoveDirectorFromGroup(directorId: string) {
+    if (!selectedGroupSummary) return;
+    setDirectorBusyId(directorId);
+    try {
+      const nextIds = selectedGroupSummary.group.directorUserIds.filter((id) => id !== directorId);
+      const res = await saasApi.setDevSchoolGroupDirectors(
+        selectedGroupSummary.group.id,
+        nextIds
+      );
+      onNotify(`Removed director from "${res.summary.group.name}".`, 'info');
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to remove director from group.',
+        'error'
+      );
+    } finally {
+      setDirectorBusyId(null);
+    }
+  }
+
+  async function handleToggleDirectorStatus(director: TenantUser) {
+    const nextStatus = director.status === 'Active' ? 'Disabled' : 'Active';
+    setDirectorBusyId(director.id);
+    try {
+      await saasApi.setDevGroupDirectorStatus(director.id, nextStatus);
+      onNotify(
+        `Group Director ${director.email} ${nextStatus === 'Active' ? 'enabled' : 'disabled'}.`,
+        'success'
+      );
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to toggle director access.',
+        'error'
+      );
+    } finally {
+      setDirectorBusyId(null);
+    }
+  }
+
+  async function handleResetDirectorPassword(director: TenantUser) {
+    setDirectorBusyId(director.id);
+    try {
+      const res = await saasApi.resetDevGroupDirectorPassword(director.id, {
+        requirePasswordChange: true,
+      });
+      setIssuedDirectorCred({
+        fullName: res.director.fullName,
+        email: res.director.email,
+        password: res.oneTimePassword,
+        mustChangePassword: Boolean(res.director.mustChangePassword),
+      });
+      onNotify(`Generated 1-time password reset for ${res.director.email}.`, 'success');
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to reset Group Director password.',
+        'error'
+      );
+    } finally {
+      setDirectorBusyId(null);
     }
   }
 
@@ -1220,9 +1865,9 @@ export function DeveloperPanel({
                           Tenant Status & Learner Utilization Matrix
                         </h2>
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                          Tier plans: {telemetry.tenants.byPlan.Enterprise} Enterprise ·{' '}
-                          {telemetry.tenants.byPlan.Growth} Growth · {telemetry.tenants.byPlan.Starter}{' '}
-                          Starter
+                          Tier plans: {telemetry.tenants.byPlan.Premium} Premium ·{' '}
+                          {telemetry.tenants.byPlan.Standard} Standard · {telemetry.tenants.byPlan.Basic}{' '}
+                          Basic
                         </p>
                       </div>
 
@@ -1343,16 +1988,29 @@ export function DeveloperPanel({
                                   {formatBytes(row.estimatedDataBytes)}
                                 </td>
                                 <td className="px-5 py-3 text-right">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setSelectedSubTenantId(row.tenant.id);
-                                      onSelectSection('subscriptions');
-                                    }}
-                                    className="font-medium text-blue-600 hover:underline dark:text-blue-400"
-                                  >
-                                    Manage
-                                  </button>
+                                  <div className="inline-flex items-center justify-end gap-3">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setRenameModalTenant(row);
+                                        setRenameModalValue(row.tenant.name);
+                                      }}
+                                      className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-blue-600 hover:underline dark:text-slate-300 dark:hover:text-blue-400"
+                                    >
+                                      <Pencil className="h-3 w-3" />
+                                      Edit Name
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedSubTenantId(row.tenant.id);
+                                        onSelectSection('subscriptions');
+                                      }}
+                                      className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                                    >
+                                      Manage
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -1361,6 +2019,63 @@ export function DeveloperPanel({
                       </table>
                     </div>
                   </div>
+
+                  {renameModalTenant && (
+                    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
+                      <form
+                        onSubmit={handleSaveRenameModal}
+                        className="w-full max-w-md space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-700 dark:bg-slate-900"
+                      >
+                        <div className="flex items-center justify-between">
+                          <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                            Rename School / Tenant
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => setRenameModalTenant(null)}
+                            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Tenant ID: <span className="font-mono">{renameModalTenant.tenant.id}</span> (@
+                          {renameModalTenant.tenant.emailDomain})
+                        </p>
+                        <div>
+                          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                            School / Tenant Name
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            minLength={2}
+                            autoFocus
+                            value={renameModalValue}
+                            onChange={(e) => setRenameModalValue(e.target.value)}
+                            className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                          />
+                        </div>
+                        <div className="flex justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setRenameModalTenant(null)}
+                            className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={renameModalSaving}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                          >
+                            <Save className="h-3.5 w-3.5" />
+                            {renameModalSaving ? 'Saving...' : 'Save Name'}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+                  )}
 
                   {/* Storage Durability & Snapshot Controls Banner */}
                   {telemetry.database.persistentStorage === false && (
@@ -1414,7 +2129,7 @@ export function DeveloperPanel({
                           <input
                             ref={dbRestoreInputRef}
                             type="file"
-                            accept=".json,application/json"
+                            accept=".json,.gz,.json.gz,application/json,application/gzip"
                             onChange={handleRestoreDatabaseFile}
                             className="hidden"
                           />
@@ -1557,7 +2272,12 @@ export function DeveloperPanel({
                         </div>
                         <div className="font-mono text-emerald-800 dark:text-emerald-300">
                           Domain: @{lastProvisioned.domain} · {lastProvisioned.plan} (
-                          {lastProvisioned.learnerCap} learner cap)
+                          {lastProvisioned.learnerCap} learner cap) · Access expires{' '}
+                          {formatTimestamp(lastProvisioned.accessExpiresAt)} (
+                          {lastProvisioned.autoFreezeOnExpiry !== false
+                            ? 'Auto-Freeze ON'
+                            : 'Auto-Freeze OFF'}
+                          )
                         </div>
                         <div className="mt-2 flex flex-wrap items-center gap-3 rounded-lg border border-emerald-300/80 bg-white px-3 py-2 dark:border-emerald-800 dark:bg-slate-900">
                           <div>
@@ -1738,9 +2458,9 @@ export function DeveloperPanel({
                         }}
                         className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
                       >
-                        <option value="Starter">Starter (150 default cap)</option>
-                        <option value="Growth">Growth (600 default cap)</option>
-                        <option value="Enterprise">Enterprise (2500 default cap)</option>
+                        <option value="Basic">Basic (KES 45,000/yr · Below 450 learners)</option>
+                        <option value="Standard">Standard (KES 60,000/yr · 451–700 learners)</option>
+                        <option value="Premium">Premium (KES 75,000/yr · 701+ learners)</option>
                       </select>
                     </div>
                     <div>
@@ -1785,6 +2505,142 @@ export function DeveloperPanel({
                         <option value="Active">Active</option>
                         <option value="Trial">Trial</option>
                       </select>
+                    </div>
+                  </div>
+
+                  {/* Timed Access Period & Automatic Kill Switch */}
+                  <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-700 dark:bg-slate-950/60">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          <Clock className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                          Service Access Period &amp; Automatic Kill Switch
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          Automatically suspends and freezes all school modules once this access period expires until subscription payment is recorded.
+                        </p>
+                      </div>
+                      <div className="flex rounded-lg border border-slate-200 bg-white p-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900">
+                        <button
+                          type="button"
+                          onClick={() => setObAccessMode('duration')}
+                          className={`rounded-md px-2.5 py-1 font-medium ${
+                            obAccessMode === 'duration'
+                              ? 'bg-slate-900 text-white dark:bg-blue-600'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Duration
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setObAccessMode('datetime')}
+                          className={`rounded-md px-2.5 py-1 font-medium ${
+                            obAccessMode === 'datetime'
+                              ? 'bg-slate-900 text-white dark:bg-blue-600'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Exact Date/Time
+                        </button>
+                      </div>
+                    </div>
+
+                    {obAccessMode === 'duration' ? (
+                      <>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(
+                            [
+                              { label: '15 Min (Demo)', val: 15, unit: 'minutes' },
+                              { label: '14 Days Trial', val: 14, unit: 'days' },
+                              { label: '30 Days', val: 30, unit: 'days' },
+                              { label: '90 Days (Term)', val: 90, unit: 'days' },
+                              { label: '1 Year', val: 1, unit: 'years' },
+                            ] as Array<{ label: string; val: number; unit: AccessPeriodUnit }>
+                          ).map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => {
+                                setObAccessDurationValue(preset.val);
+                                setObAccessDurationUnit(preset.unit);
+                              }}
+                              className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+                                obAccessDurationValue === preset.val &&
+                                obAccessDurationUnit === preset.unit
+                                  ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-400 dark:bg-blue-950/40 dark:text-blue-300'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                              Access Duration Value
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              required
+                              value={obAccessDurationValue}
+                              onChange={(e) => setObAccessDurationValue(Number(e.target.value))}
+                              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs tabular-nums focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                              Time Unit
+                            </label>
+                            <select
+                              value={obAccessDurationUnit}
+                              onChange={(e) => setObAccessDurationUnit(e.target.value as AccessPeriodUnit)}
+                              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
+                            >
+                              <option value="minutes">Minutes</option>
+                              <option value="hours">Hours</option>
+                              <option value="days">Days</option>
+                              <option value="months">Months</option>
+                              <option value="years">Years</option>
+                            </select>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Exact Access Expiry Timestamp
+                        </label>
+                        <input
+                          type="datetime-local"
+                          required
+                          value={obAccessExpiresLocal}
+                          onChange={(e) => setObAccessExpiresLocal(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
+                        />
+                      </div>
+                    )}
+
+                    <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={obAutoFreeze}
+                        onChange={(e) => setObAutoFreeze(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded accent-blue-600"
+                      />
+                      Enable automatic kill switch (freeze all modules when access lapses until paid)
+                    </label>
+
+                    <div className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                      Scheduled freeze time:{' '}
+                      {obAccessMode === 'datetime' && obAccessExpiresLocal
+                        ? formatTimestamp(fromDatetimeLocalValue(obAccessExpiresLocal))
+                        : formatTimestamp(
+                            computeAccessExpiryIso(obAccessDurationValue, obAccessDurationUnit)
+                          )}{' '}
+                      · {obAutoFreeze ? 'Auto-Freeze Active' : 'Manual Freeze Only'}
                     </div>
                   </div>
 
@@ -1916,19 +2772,34 @@ export function DeveloperPanel({
                     Each tenant maintains isolated records & email domain validation.
                   </p>
                   <div className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
-                    {(telemetry?.tenantRows || []).map((row) => (
-                      <div key={row.tenant.id} className="py-3 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold">{row.tenant.name}</span>
-                          <span className="font-mono text-[11px] text-slate-500">
-                            {row.tenant.plan}
-                          </span>
+                    {(telemetry?.tenantRows || []).map((row) => {
+                      const rem = formatRemainingAccessPeriod(
+                        row.tenant.accessExpiresAt,
+                        row.tenant.renewalDate
+                      );
+                      return (
+                        <div key={row.tenant.id} className="py-3 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold">{row.tenant.name}</span>
+                            <span className="font-mono text-[11px] text-slate-500">
+                              {row.tenant.plan}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-slate-500">
+                            @{row.tenant.emailDomain} · {row.totalLearners}/{row.learnerCap} learners
+                          </div>
+                          <div
+                            className={`mt-0.5 font-mono text-[11px] tabular-nums ${
+                              rem.expired || row.tenant.status === 'Suspended'
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {rem.label}
+                          </div>
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-slate-500">
-                          @{row.tenant.emailDomain} · {row.totalLearners}/{row.learnerCap} learners
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -1952,7 +2823,7 @@ export function DeveloperPanel({
 
               {/* Concrete Tier Catalog Strip */}
               <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                {(['Starter', 'Growth', 'Enterprise'] as TenantPlan[]).map((tierKey) => {
+                {(['Basic', 'Standard', 'Premium'] as TenantPlan[]).map((tierKey) => {
                   const tier = TIER_SUBSCRIPTION_CATALOG[tierKey];
                   const count = telemetry?.tenants.byPlan[tierKey] ?? 0;
                   return (
@@ -1967,12 +2838,12 @@ export function DeveloperPanel({
                         </span>
                       </div>
                       <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        {tier.audience}
+                        {tier.learnerBand}
                       </p>
                       <div className="mt-3 flex items-baseline justify-between border-t border-slate-100 pt-2.5 font-mono text-xs tabular-nums dark:border-slate-800">
                         <span>Cap: {tier.defaultCap.toLocaleString()} learners</span>
-                        <span className="font-semibold">
-                          KES {tier.monthlyKes.toLocaleString()}/mo
+                        <span className="font-semibold text-blue-700 dark:text-blue-400">
+                          KES {tier.annualKes.toLocaleString()}/yr
                         </span>
                       </div>
                     </div>
@@ -1990,6 +2861,10 @@ export function DeveloperPanel({
                     {(telemetry?.tenantRows || []).map((row) => {
                       const selected = row.tenant.id === selectedSubTenantId;
                       const isSuspended = row.tenant.status === 'Suspended';
+                      const rem = formatRemainingAccessPeriod(
+                        row.tenant.accessExpiresAt,
+                        row.tenant.renewalDate
+                      );
                       return (
                         <button
                           key={row.tenant.id}
@@ -2022,6 +2897,18 @@ export function DeveloperPanel({
                               {row.tenant.plan} · {row.tenant.subscriptionCycle || 'Annual'} · Cap{' '}
                               {row.totalLearners}/{row.learnerCap} ({row.utilizationPct}%)
                             </div>
+                            <div
+                              className={`mt-0.5 font-mono text-[11px] tabular-nums ${
+                                rem.expired || isSuspended
+                                  ? 'text-red-600 dark:text-red-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {rem.label} ·{' '}
+                              {row.tenant.autoFreezeOnExpiry !== false
+                                ? 'Auto-Freeze ON'
+                                : 'Auto-Freeze OFF'}
+                            </div>
                           </div>
                           <Sliders className="h-4 w-4 shrink-0 text-slate-400" />
                         </button>
@@ -2030,20 +2917,108 @@ export function DeveloperPanel({
                   </div>
                 </div>
 
-                {/* Selected Tenant Lifecycle & Kill Switch Control Panel */}
+                {/* Selected Tenant Identity, Lifecycle & Kill Switch Control Panel */}
                 {selectedSubRow && (
                   <div className="space-y-5 lg:col-span-5">
+                    <form
+                      onSubmit={handleSaveTenantDetails}
+                      className="space-y-3 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="font-display text-sm font-bold">
+                          School / Tenant Name &amp; Identity
+                        </h2>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {selectedSubRow.tenant.id}
+                        </span>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          School / Tenant Name
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={2}
+                          value={editDetailsName}
+                          onChange={(e) => setEditDetailsName(e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Location
+                          </label>
+                          <input
+                            type="text"
+                            value={editDetailsLocation}
+                            onChange={(e) => setEditDetailsLocation(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Contact Phone
+                          </label>
+                          <input
+                            type="text"
+                            value={editDetailsContactPhone}
+                            onChange={(e) => setEditDetailsContactPhone(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                          />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Contact Email
+                          </label>
+                          <input
+                            type="email"
+                            value={editDetailsContactEmail}
+                            onChange={(e) => setEditDetailsContactEmail(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Postal Address
+                          </label>
+                          <input
+                            type="text"
+                            value={editDetailsPostalAddress}
+                            onChange={(e) => setEditDetailsPostalAddress(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                          />
+                        </div>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={detailsSaving}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {detailsSaving ? 'Saving School Name...' : 'Save School Name & Details'}
+                      </button>
+                    </form>
+
                     <form
                       onSubmit={handleSaveSubscription}
                       className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
                     >
                       <div>
                         <h2 className="font-display text-sm font-bold">
-                          Tier & Cap Allocation · {selectedSubRow.tenant.name}
+                          Tier, Cap &amp; Access Expiry · {selectedSubRow.tenant.name}
                         </h2>
                         <p className="mt-0.5 font-mono text-[11px] text-slate-500">
-                          Current utilization: {selectedSubRow.totalLearners} /{' '}
-                          {selectedSubRow.learnerCap} enrolled learners
+                          Enrolled: {selectedSubRow.totalLearners} / {selectedSubRow.learnerCap} ·{' '}
+                          {
+                            formatRemainingAccessPeriod(
+                              selectedSubRow.tenant.accessExpiresAt,
+                              selectedSubRow.tenant.renewalDate
+                            ).label
+                          }
                         </p>
                       </div>
 
@@ -2061,9 +3036,9 @@ export function DeveloperPanel({
                             }}
                             className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
                           >
-                            <option value="Starter">Starter</option>
-                            <option value="Growth">Growth</option>
-                            <option value="Enterprise">Enterprise</option>
+                            <option value="Basic">Basic (KES 45,000/yr · &lt;450)</option>
+                            <option value="Standard">Standard (KES 60,000/yr · 451–700)</option>
+                            <option value="Premium">Premium (KES 75,000/yr · 701+)</option>
                           </select>
                         </div>
 
@@ -2082,7 +3057,7 @@ export function DeveloperPanel({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div>
                           <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                             Billing Cycle
@@ -2099,16 +3074,48 @@ export function DeveloperPanel({
 
                         <div>
                           <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                            Renewal Date
+                            Access Expires At
                           </label>
                           <input
-                            type="date"
-                            value={editRenewalDate}
-                            onChange={(e) => setEditRenewalDate(e.target.value)}
-                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                            type="datetime-local"
+                            value={editAccessExpiresLocal}
+                            onChange={(e) => setEditAccessExpiresLocal(e.target.value)}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                           />
                         </div>
                       </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-medium text-slate-500">Quick extend:</span>
+                        {(
+                          [
+                            { label: '+15m', val: 15, unit: 'minutes' },
+                            { label: '+7d', val: 7, unit: 'days' },
+                            { label: '+30d', val: 30, unit: 'days' },
+                            { label: '+90d', val: 90, unit: 'days' },
+                            { label: '+1y', val: 1, unit: 'years' },
+                          ] as Array<{ label: string; val: number; unit: AccessPeriodUnit }>
+                        ).map((ext) => (
+                          <button
+                            key={ext.label}
+                            type="button"
+                            onClick={() => extendEditAccessPeriod(ext.val, ext.unit)}
+                            className="rounded border border-slate-200 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            {ext.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={editAutoFreeze}
+                          onChange={(e) => setEditAutoFreeze(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded accent-blue-600"
+                        />
+                        Auto-engage kill switch when access expires
+                      </label>
 
                       {editCap < selectedSubRow.totalLearners && (
                         <p className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
@@ -2123,8 +3130,150 @@ export function DeveloperPanel({
                         disabled={subSaving}
                         className="w-full rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                       >
-                        {subSaving ? 'Saving Lifecycle...' : 'Save Tier & Learner Cap'}
+                        {subSaving ? 'Saving Lifecycle...' : 'Save Tier, Cap & Access Expiry'}
                       </button>
+                    </form>
+
+                    {/* Record Subscription Payment & Auto-Restore Access */}
+                    <form
+                      onSubmit={handleRecordSubscriptionPayment}
+                      className="space-y-3 rounded-xl border border-emerald-200 bg-white p-5 dark:border-emerald-900/60 dark:bg-slate-900"
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                          <CreditCard className="h-4 w-4" />
+                          Record Subscription Payment &amp; Unlock
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {payCurrency}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Recording verified payment extends active service access and automatically lifts any expiry freeze.
+                      </p>
+
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Amount ({payCurrency})
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            required
+                            value={payAmount}
+                            onChange={(e) => setPayAmount(Number(e.target.value))}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Payment Method
+                          </label>
+                          <select
+                            value={payMethod}
+                            onChange={(e) => setPayMethod(e.target.value as PaymentMethod)}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                          >
+                            <option value="Mobile Money">Mobile Money (M-Pesa)</option>
+                            <option value="Bank Transfer">Bank Transfer</option>
+                            <option value="Card">Card</option>
+                            <option value="Cash">Cash</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Transaction Reference
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={payReference}
+                          onChange={(e) => setPayReference(e.target.value)}
+                          placeholder="e.g. MPESA-UBX91204 or EFT-2026-88"
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Extension Length
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            required
+                            value={payDurationValue}
+                            onChange={(e) => setPayDurationValue(Number(e.target.value))}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Unit
+                          </label>
+                          <select
+                            value={payDurationUnit}
+                            onChange={(e) => setPayDurationUnit(e.target.value as AccessPeriodUnit)}
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                          >
+                            <option value="minutes">Minutes</option>
+                            <option value="hours">Hours</option>
+                            <option value="days">Days</option>
+                            <option value="months">Months</option>
+                            <option value="years">Years</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={payNotes}
+                        onChange={(e) => setPayNotes(e.target.value)}
+                        placeholder="Optional invoice / billing notes"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+
+                      <button
+                        type="submit"
+                        disabled={paySubmitting}
+                        className="w-full rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {paySubmitting
+                          ? 'Recording Payment & Restoring...'
+                          : 'Record Payment & Restore Tenant Access'}
+                      </button>
+
+                      {(selectedSubRow.tenant.paymentHistory?.length ?? 0) > 0 && (
+                        <div className="border-t border-slate-100 pt-2.5 dark:border-slate-800">
+                          <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                            Recent Subscription Payments
+                          </div>
+                          <div className="mt-1.5 max-h-32 space-y-1.5 overflow-y-auto">
+                            {selectedSubRow.tenant.paymentHistory!.slice(0, 5).map((p) => (
+                              <div
+                                key={p.id}
+                                className="flex items-center justify-between gap-2 rounded border border-slate-100 px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-800"
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate font-semibold text-slate-800 dark:text-slate-200">
+                                    {p.currency} {p.amount.toLocaleString()} · {p.method} ({p.reference})
+                                  </div>
+                                  <div className="text-[10px] text-slate-500">
+                                    +{p.periodLabel} · until {formatTimestamp(p.newExpiresAt)}
+                                  </div>
+                                </div>
+                                <span className="shrink-0 text-[10px] text-slate-400">
+                                  {formatTimestamp(p.paidAt)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </form>
 
                     {/* Account Suspension / Kill Switch */}
@@ -2139,7 +3288,7 @@ export function DeveloperPanel({
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 dark:text-slate-400">
-                        Suspending immediately revokes all school staff login and live API access for{' '}
+                        Suspending immediately freezes all school modules and revokes live API access for{' '}
                         <span className="font-semibold">{selectedSubRow.tenant.name}</span>.
                       </p>
 
@@ -2150,11 +3299,16 @@ export function DeveloperPanel({
                               Reason: {selectedSubRow.tenant.suspensionReason}
                             </div>
                           )}
+                          {isTenantAccessExpired(selectedSubRow.tenant) ? (
+                            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+                              Access period expired ({formatTimestamp(selectedSubRow.tenant.accessExpiresAt)}). Record a subscription payment above or extend Access Expires At before restoring.
+                            </div>
+                          ) : null}
                           <button
                             type="button"
-                            disabled={subSaving}
+                            disabled={subSaving || isTenantAccessExpired(selectedSubRow.tenant)}
                             onClick={() => handleKillSwitch(selectedSubRow.tenant.id, 'Active')}
-                            className="w-full rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            className="w-full rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             Restore Tenant Access (Set Active)
                           </button>
@@ -2390,8 +3544,9 @@ export function DeveloperPanel({
                   Safe Support Impersonation Tool
                 </h1>
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Issue a time-boxed (1 hour), audited support token to inspect any school workspace as
-                  a target user. Read-Only mode blocks all mutating API writes in backend middleware.
+                  Issue a time-boxed (1 hour), developer-audited silent support token to inspect any
+                  school workspace without notifying the tenant. Read-Only mode blocks all mutating
+                  API writes in backend middleware.
                 </p>
               </div>
 
@@ -2896,6 +4051,1093 @@ export function DeveloperPanel({
                     {statSaving ? 'Saving Schedule...' : 'Save Statutory Schedule'}
                   </button>
                 </form>
+              </div>
+            </div>
+          )}
+
+          {/* ============================================================
+              MODULE 6: SCHOOL GROUPS & GROUP DIRECTORS (/dev/groups)
+             ============================================================ */}
+          {section === 'groups' && (
+            <div className="space-y-6">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+                <div>
+                  <h1 className="font-display text-xl font-bold tracking-tight">
+                    School Groups &amp; Executive Directors Layer
+                  </h1>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Organize independent school tenants under editable group names, provision read-only
+                    Group Directors, and configure dynamic pricing per school and per group viewer.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateGroupForm((prev) => !prev)}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {showCreateGroupForm ? 'Hide New Group Form' : 'New School Group'}
+                </button>
+              </div>
+
+              {/* Group Layer KPI Strip */}
+              <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+                <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    School Groups
+                  </div>
+                  <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
+                    {groupsOverview?.groups.length ?? 0}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {groupsOverview?.groups.filter((g) => g.group.status === 'Active').length ?? 0}{' '}
+                    active groups
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Schools Connected
+                  </div>
+                  <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
+                    {
+                      new Set(
+                        (groupsOverview?.groups || []).flatMap((g) => g.group.tenantIds)
+                      ).size
+                    }
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Of {groupsOverview?.availableTenants.length ?? 0} independent tenants
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Group Directors
+                  </div>
+                  <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
+                    {groupsOverview?.allDirectors.filter((d) => d.status === 'Active').length ?? 0}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {groupsOverview?.allDirectors.length ?? 0} total provisioned seats
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Group Layer Fee Volume
+                  </div>
+                  <div className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
+                    KES{' '}
+                    {(groupsOverview?.groups || [])
+                      .reduce((sum, g) => sum + g.feeBreakdown.totalFee, 0)
+                      .toLocaleString()}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Schools &times; Rate + Viewers &times; Rate
+                  </div>
+                </div>
+              </div>
+
+              {/* Create New School Group Panel */}
+              {showCreateGroupForm && (
+                <form
+                  onSubmit={handleCreateSchoolGroup}
+                  className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+                >
+                  <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
+                    <div>
+                      <h2 className="font-display text-sm font-bold">
+                        Create Independent School Group
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Use any custom group or network name — editable anytime without renaming member
+                        schools.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateGroupForm(false)}
+                      className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Editable School Group Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={2}
+                        value={newGroupName}
+                        onChange={(e) => setNewGroupName(e.target.value)}
+                        placeholder="e.g. Rift Valley Education Trust"
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Headquarters / Region
+                      </label>
+                      <input
+                        type="text"
+                        value={newGroupHq}
+                        onChange={(e) => setNewGroupHq(e.target.value)}
+                        placeholder="e.g. Westlands, Nairobi"
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Group Layer Status
+                      </label>
+                      <select
+                        value={newGroupStatus}
+                        onChange={(e) => setNewGroupStatus(e.target.value as SchoolGroupStatus)}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      >
+                        <option value="Active">Active</option>
+                        <option value="Suspended">Suspended</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Secretariat Contact Email
+                      </label>
+                      <input
+                        type="email"
+                        value={newGroupEmail}
+                        onChange={(e) => setNewGroupEmail(e.target.value)}
+                        placeholder="board@trust-network.org"
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Contact Phone
+                      </label>
+                      <input
+                        type="text"
+                        value={newGroupPhone}
+                        onChange={(e) => setNewGroupPhone(e.target.value)}
+                        placeholder="+254 700 000 000"
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Description / Charter
+                      </label>
+                      <input
+                        type="text"
+                        value={newGroupDesc}
+                        onChange={(e) => setNewGroupDesc(e.target.value)}
+                        placeholder="Optional summary of group governance scope"
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Group Layer Dynamic Fee Inputs */}
+                  <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                        Group Analytics Layer Pricing (By Assigned Schools &amp; Active Group Viewers)
+                      </span>
+                      <span className="font-mono text-xs font-bold text-blue-700 tabular-nums dark:text-blue-400">
+                        Projected Fee: {newGroupCurrency}{' '}
+                        {(
+                          (Number(newGroupBaseFee) || 0) +
+                          newGroupTenantIds.length * (Number(newGroupPerSchoolFee) || 0)
+                        ).toLocaleString()}{' '}
+                        / {newGroupCycle}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-6">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Currency
+                        </label>
+                        <select
+                          value={newGroupCurrency}
+                          onChange={(e) => setNewGroupCurrency(e.target.value as CurrencyCode)}
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                        >
+                          <option value="KES">KES</option>
+                          <option value="USD">USD</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Cycle
+                        </label>
+                        <select
+                          value={newGroupCycle}
+                          onChange={(e) => setNewGroupCycle(e.target.value as SubscriptionCycle)}
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                        >
+                          <option value="Annual">Annual</option>
+                          <option value="Monthly">Monthly</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Base Fee
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={newGroupBaseFee}
+                          onChange={(e) => setNewGroupBaseFee(Number(e.target.value))}
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Per School Fee
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={newGroupPerSchoolFee}
+                          onChange={(e) => setNewGroupPerSchoolFee(Number(e.target.value))}
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Per Viewer Fee
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={newGroupPerViewerFee}
+                          onChange={(e) => setNewGroupPerViewerFee(Number(e.target.value))}
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Payment Status
+                        </label>
+                        <select
+                          value={newGroupPaymentStatus}
+                          onChange={(e) =>
+                            setNewGroupPaymentStatus(e.target.value as SchoolGroupPaymentStatus)
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                        >
+                          <option value="Paid">Paid</option>
+                          <option value="Pending">Pending</option>
+                          <option value="Overdue">Overdue</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Initial Schools Selection */}
+                  <div>
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Assign Initial Independent School Tenants ({newGroupTenantIds.length} selected)
+                      </span>
+                      {newGroupTenantIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setNewGroupTenantIds([])}
+                          className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          Clear selection
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid max-h-44 grid-cols-1 gap-2 overflow-y-auto rounded-lg border border-slate-200 p-2.5 sm:grid-cols-2 lg:grid-cols-3 dark:border-slate-800">
+                      {(groupsOverview?.availableTenants || []).map((t) => {
+                        const checked = newGroupTenantIds.includes(t.id);
+                        return (
+                          <label
+                            key={t.id}
+                            className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                              checked
+                                ? 'border-blue-500 bg-blue-50/70 dark:border-blue-500/70 dark:bg-blue-950/30'
+                                : 'border-slate-200 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/50'
+                            }`}
+                          >
+                            <span className="flex min-w-0 items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setNewGroupTenantIds((prev) => [...prev, t.id]);
+                                  } else {
+                                    setNewGroupTenantIds((prev) => prev.filter((id) => id !== t.id));
+                                  }
+                                }}
+                                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                              />
+                              <span className="truncate font-medium">{t.name}</span>
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] text-slate-500 tabular-nums">
+                              {t.activeLearners}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateGroupForm(false)}
+                      className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={creatingGroup}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      {creatingGroup ? 'Creating...' : 'Create School Group'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* Split View: Group Selector (Left) & Group Detail Manager (Right) */}
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+                {/* Left: Registered School Groups */}
+                <div className="space-y-4 lg:col-span-4">
+                  <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="font-display text-sm font-bold">School Groups Directory</h2>
+                      <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                        {filteredGroupsList.length} shown
+                      </span>
+                    </div>
+                    <div className="relative mt-3">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="search"
+                        value={groupListSearch}
+                        onChange={(e) => setGroupListSearch(e.target.value)}
+                        placeholder="Search groups or schools..."
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="mt-3 space-y-2">
+                      {filteredGroupsList.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-slate-200 p-6 text-center text-xs text-slate-500 dark:border-slate-800">
+                          No school groups yet. Click &ldquo;New School Group&rdquo; above to create
+                          one.
+                        </div>
+                      ) : (
+                        filteredGroupsList.map((item) => {
+                          const isSelected = item.group.id === selectedGroupId;
+                          return (
+                            <button
+                              key={item.group.id}
+                              type="button"
+                              onClick={() => setSelectedGroupId(item.group.id)}
+                              className={`w-full rounded-lg border p-3 text-left transition-colors ${
+                                isSelected
+                                  ? 'border-blue-600 bg-blue-50/70 dark:border-blue-500 dark:bg-blue-950/30'
+                                  : 'border-slate-200 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/50'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-semibold text-xs text-slate-900 dark:text-slate-100">
+                                  {item.group.name}
+                                </span>
+                                <span
+                                  className={`shrink-0 font-mono text-[11px] font-semibold ${
+                                    item.group.status === 'Active'
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : 'text-red-600 dark:text-red-400'
+                                  }`}
+                                >
+                                  {item.group.status}
+                                </span>
+                              </div>
+                              {item.group.headquarters && (
+                                <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                  {item.group.headquarters}
+                                </p>
+                              )}
+                              <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px] text-slate-600 tabular-nums dark:border-slate-800 dark:text-slate-400">
+                                <span>
+                                  {item.feeBreakdown.schoolCount} schools ·{' '}
+                                  {item.feeBreakdown.activeViewerCount} viewers
+                                </span>
+                                <span className="font-mono font-semibold text-slate-900 dark:text-slate-200">
+                                  {item.feeBreakdown.currency}{' '}
+                                  {item.feeBreakdown.totalFee.toLocaleString()}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Right: Selected Group Management Workspace */}
+                <div className="space-y-6 lg:col-span-8">
+                  {!selectedGroupSummary ? (
+                    <div className="rounded-xl border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
+                      <Network className="mx-auto h-8 w-8 text-slate-400" />
+                      <p className="mt-3 text-sm font-semibold">Select or Create a School Group</p>
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        Manage independent group identity, member schools, read-only Group Directors,
+                        and group-layer billing from one view.
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {/* 1. Group Identity & Dynamic Layer Billing */}
+                      <form
+                        onSubmit={handleSaveGroupMeta}
+                        className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
+                          <div>
+                            <h2 className="font-display text-sm font-bold">
+                              Group Identity, Governance Status &amp; Billing Layer
+                            </h2>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              ID <span className="font-mono">{selectedGroupSummary.group.id}</span> ·
+                              Updated {formatTimestamp(selectedGroupSummary.group.updatedAt)}
+                            </p>
+                          </div>
+                          {liveDraftGroupFee && (
+                            <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-right dark:border-blue-900/60 dark:bg-blue-950/30">
+                              <div className="text-[10px] font-medium uppercase tracking-wider text-blue-700 dark:text-blue-300">
+                                Computed Group Fee ({liveDraftGroupFee.billingCycle})
+                              </div>
+                              <div className="font-mono text-sm font-bold text-blue-900 tabular-nums dark:text-blue-200">
+                                {liveDraftGroupFee.currency}{' '}
+                                {liveDraftGroupFee.totalFee.toLocaleString()}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              Editable Group Name *
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              minLength={2}
+                              value={grpEditName}
+                              onChange={(e) => setGrpEditName(e.target.value)}
+                              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              Group Status
+                            </label>
+                            <select
+                              value={grpEditStatus}
+                              onChange={(e) => setGrpEditStatus(e.target.value as SchoolGroupStatus)}
+                              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            >
+                              <option value="Active">Active (Directors Can View Analytics)</option>
+                              <option value="Suspended">
+                                Suspended (Blocks Group Portal Only; Schools Unaffected)
+                              </option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              Headquarters / Region
+                            </label>
+                            <input
+                              type="text"
+                              value={grpEditHq}
+                              onChange={(e) => setGrpEditHq(e.target.value)}
+                              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              Contact Email
+                            </label>
+                            <input
+                              type="email"
+                              value={grpEditEmail}
+                              onChange={(e) => setGrpEditEmail(e.target.value)}
+                              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              Contact Phone
+                            </label>
+                            <input
+                              type="text"
+                              value={grpEditPhone}
+                              onChange={(e) => setGrpEditPhone(e.target.value)}
+                              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                              Description
+                            </label>
+                            <input
+                              type="text"
+                              value={grpEditDesc}
+                              onChange={(e) => setGrpEditDesc(e.target.value)}
+                              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Group Fee Calculation Matrix */}
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60">
+                          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Currency
+                              </label>
+                              <select
+                                value={grpEditCurrency}
+                                onChange={(e) => setGrpEditCurrency(e.target.value as CurrencyCode)}
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                              >
+                                <option value="KES">KES</option>
+                                <option value="USD">USD</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Billing Cycle
+                              </label>
+                              <select
+                                value={grpEditCycle}
+                                onChange={(e) => setGrpEditCycle(e.target.value as SubscriptionCycle)}
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                              >
+                                <option value="Annual">Annual</option>
+                                <option value="Monthly">Monthly</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Base Fee
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={grpEditBaseFee}
+                                onChange={(e) => setGrpEditBaseFee(Number(e.target.value))}
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Rate / School
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={grpEditPerSchoolFee}
+                                onChange={(e) => setGrpEditPerSchoolFee(Number(e.target.value))}
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Rate / Viewer
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={grpEditPerViewerFee}
+                                onChange={(e) => setGrpEditPerViewerFee(Number(e.target.value))}
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Fee Status
+                              </label>
+                              <select
+                                value={grpEditPaymentStatus}
+                                onChange={(e) =>
+                                  setGrpEditPaymentStatus(e.target.value as SchoolGroupPaymentStatus)
+                                }
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                              >
+                                <option value="Paid">Paid</option>
+                                <option value="Pending">Pending</option>
+                                <option value="Overdue">Overdue</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          {liveDraftGroupFee && (
+                            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 font-mono text-[11px] text-slate-600 tabular-nums dark:border-slate-800 dark:text-slate-400">
+                              <span>
+                                Formula: {liveDraftGroupFee.baseFee.toLocaleString()} base + (
+                                {liveDraftGroupFee.schoolCount} schools &times;{' '}
+                                {liveDraftGroupFee.perSchoolFee.toLocaleString()}) + (
+                                {liveDraftGroupFee.billableViewerCount} active viewers &times;{' '}
+                                {liveDraftGroupFee.perViewerFee.toLocaleString()})
+                              </span>
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                Total: {liveDraftGroupFee.currency}{' '}
+                                {liveDraftGroupFee.totalFee.toLocaleString()} ({grpEditPaymentStatus})
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={savingGroupMeta}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                          >
+                            <Save className="h-3.5 w-3.5" />
+                            {savingGroupMeta ? 'Saving Group...' : 'Save Group Name & Billing'}
+                          </button>
+                        </div>
+                      </form>
+
+                      {/* 2. Assign Independent School Tenants */}
+                      <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3 dark:border-slate-800">
+                          <div>
+                            <h2 className="font-display text-sm font-bold">
+                              Assigned Independent School Tenants ({grpDraftTenantIds.length})
+                            </h2>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              Member schools retain full independent administration, tenant users, and
+                              separate school subscriptions.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleSaveGroupTenants}
+                            disabled={!groupTenantSelectionChanged || savingGroupTenants}
+                            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40 dark:bg-blue-600 dark:hover:bg-blue-700"
+                          >
+                            <Save className="h-3.5 w-3.5" />
+                            {savingGroupTenants ? 'Updating Schools...' : 'Save School Assignments'}
+                          </button>
+                        </div>
+
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                          <input
+                            type="search"
+                            value={grpTenantSearch}
+                            onChange={(e) => setGrpTenantSearch(e.target.value)}
+                            placeholder="Filter independent school tenants by name, location, or tier..."
+                            className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                        </div>
+
+                        <div className="grid max-h-64 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2">
+                          {filteredGroupAvailableTenants.map((t) => {
+                            const selected = grpDraftTenantIds.includes(t.id);
+                            return (
+                              <label
+                                key={t.id}
+                                className={`flex cursor-pointer items-start justify-between gap-2 rounded-lg border p-3 text-xs transition-colors ${
+                                  selected
+                                    ? 'border-blue-600 bg-blue-50/70 dark:border-blue-500 dark:bg-blue-950/30'
+                                    : 'border-slate-200 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/50'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-start gap-2.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={selected}
+                                    onChange={(e) => {
+                                      if (e.target.checked) {
+                                        setGrpDraftTenantIds((prev) => [...prev, t.id]);
+                                      } else {
+                                        setGrpDraftTenantIds((prev) =>
+                                          prev.filter((id) => id !== t.id)
+                                        );
+                                      }
+                                    }}
+                                    className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                                  />
+                                  <span className="min-w-0">
+                                    <span className="block truncate font-semibold text-slate-900 dark:text-slate-100">
+                                      {t.name}
+                                    </span>
+                                    <span className="mt-0.5 block truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                      {t.location} · {t.plan} Tier
+                                    </span>
+                                  </span>
+                                </span>
+                                <span className="shrink-0 text-right font-mono text-[11px] tabular-nums">
+                                  <span className="block font-semibold text-slate-800 dark:text-slate-200">
+                                    {t.activeLearners}/{t.learnerCap}
+                                  </span>
+                                  <span
+                                    className={
+                                      t.status === 'Active'
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : t.status === 'Trial'
+                                        ? 'text-amber-600 dark:text-amber-400'
+                                        : 'text-red-600 dark:text-red-400'
+                                    }
+                                  >
+                                    {t.status}
+                                  </span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* 3. Group Directors Management (Read-Only Group Viewers) */}
+                      <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
+                          <div>
+                            <h2 className="font-display text-sm font-bold">
+                              Group Directors (Centralized Read-Only Viewers)
+                            </h2>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              Group Directors only view analytics for groups assigned to them and cannot
+                              edit school records or enter individual school admin workspaces.
+                            </p>
+                          </div>
+                          <span className="font-mono text-xs text-slate-500 tabular-nums">
+                            {selectedGroupSummary.directors.filter((d) => d.status === 'Active').length}{' '}
+                            active / {selectedGroupSummary.directors.length} assigned
+                          </span>
+                        </div>
+
+                        {issuedDirectorCred && (
+                          <div className="rounded-lg border border-emerald-300 bg-emerald-50/70 p-4 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/30">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <p className="font-semibold text-emerald-900 dark:text-emerald-200">
+                                  Group Director Credentials Issued — {issuedDirectorCred.fullName}
+                                </p>
+                                <p className="mt-1 font-mono text-[11px] text-emerald-800 dark:text-emerald-300">
+                                  Email: {issuedDirectorCred.email} · 1-Time Password:{' '}
+                                  <span className="font-bold">{issuedDirectorCred.password}</span>
+                                  {issuedDirectorCred.mustChangePassword
+                                    ? ' (Forced change on login)'
+                                    : ''}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(
+                                    `Email: ${issuedDirectorCred.email}\nPassword: ${issuedDirectorCred.password}`
+                                  );
+                                  onNotify('Copied director login credentials to clipboard.', 'info');
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-400 bg-white px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+                              >
+                                <Copy className="h-3 w-3" />
+                                Copy
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Assigned Directors List */}
+                        {selectedGroupSummary.directors.length === 0 ? (
+                          <div className="rounded-lg border border-dashed border-slate-200 p-4 text-center text-xs text-slate-500 dark:border-slate-800">
+                            No Group Directors assigned to {selectedGroupSummary.group.name} yet.
+                            Invite one below or assign an existing Group Director.
+                          </div>
+                        ) : (
+                          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                            <table className="w-full text-left text-xs">
+                              <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+                                <tr>
+                                  <th className="px-3.5 py-2.5">Director</th>
+                                  <th className="px-3.5 py-2.5">Email</th>
+                                  <th className="px-3.5 py-2.5">Access</th>
+                                  <th className="px-3.5 py-2.5">Last Login</th>
+                                  <th className="px-3.5 py-2.5 text-right">Actions</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                                {selectedGroupSummary.directors.map((dir) => (
+                                  <tr key={dir.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                                    <td className="px-3.5 py-2.5 font-medium text-slate-900 dark:text-slate-100">
+                                      <div>{dir.fullName}</div>
+                                      {dir.mustChangePassword && (
+                                        <span className="font-mono text-[10px] text-amber-600 dark:text-amber-400">
+                                          1-time password pending
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="px-3.5 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                                      {dir.email}
+                                    </td>
+                                    <td className="px-3.5 py-2.5">
+                                      <span
+                                        className={`font-mono text-[11px] font-semibold ${
+                                          dir.status === 'Active'
+                                            ? 'text-emerald-600 dark:text-emerald-400'
+                                            : 'text-red-600 dark:text-red-400'
+                                        }`}
+                                      >
+                                        {dir.status}
+                                      </span>
+                                    </td>
+                                    <td className="px-3.5 py-2.5 font-mono text-[11px] text-slate-500 tabular-nums">
+                                      {formatTimestamp(dir.lastLoginAt)}
+                                    </td>
+                                    <td className="px-3.5 py-2.5 text-right">
+                                      <div className="inline-flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={directorBusyId === dir.id}
+                                          onClick={() => handleToggleDirectorStatus(dir)}
+                                          className="rounded border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                        >
+                                          {dir.status === 'Active' ? 'Disable' : 'Enable'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={directorBusyId === dir.id}
+                                          onClick={() => handleResetDirectorPassword(dir)}
+                                          className="rounded border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                        >
+                                          Reset PW
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={directorBusyId === dir.id}
+                                          onClick={() => handleRemoveDirectorFromGroup(dir.id)}
+                                          aria-label={`Remove ${dir.fullName} from group`}
+                                          className="rounded border border-red-200 px-2 py-1 text-[11px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/60 dark:text-red-300 dark:hover:bg-red-950/40"
+                                        >
+                                          Unassign
+                                        </button>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {/* Assign Existing Group Director */}
+                        {unassignedDirectorsForSelected.length > 0 && (
+                          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+                            <div className="min-w-[220px] flex-1">
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Assign Existing Group Director to This Group
+                              </label>
+                              <select
+                                value={assignExistingDirectorId}
+                                onChange={(e) => setAssignExistingDirectorId(e.target.value)}
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                              >
+                                <option value="">Select existing Group Director...</option>
+                                {unassignedDirectorsForSelected.map((d) => (
+                                  <option key={d.id} value={d.id}>
+                                    {d.fullName} ({d.email}) · {d.status}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!assignExistingDirectorId || assigningDirector}
+                              onClick={handleAssignExistingDirector}
+                              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <UserCheck className="h-3.5 w-3.5" />
+                              {assigningDirector ? 'Assigning...' : 'Assign Existing Director'}
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Invite New Group Director Form */}
+                        <form
+                          onSubmit={handleInviteGroupDirector}
+                          className="space-y-3 rounded-lg border border-slate-200 p-4 dark:border-slate-800"
+                        >
+                          <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                            <UserPlus className="h-3.5 w-3.5 text-blue-600" />
+                            Invite &amp; Provision New Group Director
+                          </div>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Full Name *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={dirInviteName}
+                                onChange={(e) => setDirInviteName(e.target.value)}
+                                placeholder="e.g. Dr.Grace Muthoni"
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Email Address *
+                              </label>
+                              <input
+                                type="email"
+                                required
+                                value={dirInviteEmail}
+                                onChange={(e) => setDirInviteEmail(e.target.value)}
+                                placeholder="director@trust-network.org"
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Phone (Optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={dirInvitePhone}
+                                onChange={(e) => setDirInvitePhone(e.target.value)}
+                                placeholder="+254 712 345 678"
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                Custom Password (Optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={dirInvitePassword}
+                                onChange={(e) => setDirInvitePassword(e.target.value)}
+                                placeholder="Auto 1-time password"
+                                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                              />
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                              <input
+                                type="checkbox"
+                                checked={dirInviteRequireOtp}
+                                onChange={(e) => setDirInviteRequireOtp(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                              />
+                              Require 1-time password change on first login
+                            </label>
+                            <button
+                              type="submit"
+                              disabled={invitingDirector}
+                              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                            >
+                              <UserPlus className="h-3.5 w-3.5" />
+                              {invitingDirector ? 'Provisioning...' : 'Invite Group Director'}
+                            </button>
+                          </div>
+                        </form>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Group Audit Log Trail */}
+              <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+                <div className="flex flex-col gap-3 border-b border-slate-200 pb-3 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+                  <div className="flex items-center gap-2">
+                    <History className="h-4 w-4 text-slate-500" />
+                    <div>
+                      <h2 className="font-display text-sm font-bold">
+                        Group Assignments, Access &amp; Billing Audit Log
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Immutable audit trail for group edits, tenant assignments, director access,
+                        and group billing changes.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedGroupSummary && (
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                        <input
+                          type="checkbox"
+                          checked={groupAuditScopeSelectedOnly}
+                          onChange={(e) => setGroupAuditScopeSelectedOnly(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+                        />
+                        Selected group only
+                      </label>
+                    )}
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type="search"
+                        value={groupAuditSearch}
+                        onChange={(e) => setGroupAuditSearch(e.target.value)}
+                        placeholder="Search audit events..."
+                        className="rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {filteredGroupAuditLogs.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-slate-500">
+                    No group audit log entries match the current filter.
+                  </p>
+                ) : (
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                        <tr>
+                          <th className="py-2 pr-4">Timestamp</th>
+                          <th className="py-2 pr-4">Action</th>
+                          <th className="py-2 pr-4">Group</th>
+                          <th className="py-2 pr-4">Actor</th>
+                          <th className="py-2">Summary</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {filteredGroupAuditLogs.slice(0, 60).map((entry) => (
+                          <tr key={entry.id}>
+                            <td className="whitespace-nowrap py-2.5 pr-4 font-mono text-[11px] text-slate-500 tabular-nums">
+                              {formatTimestamp(entry.timestamp)}
+                            </td>
+                            <td className="whitespace-nowrap py-2.5 pr-4 font-mono text-[11px] font-semibold text-blue-700 dark:text-blue-400">
+                              {entry.action}
+                            </td>
+                            <td className="whitespace-nowrap py-2.5 pr-4 font-medium text-slate-900 dark:text-slate-100">
+                              {entry.groupName}
+                            </td>
+                            <td className="whitespace-nowrap py-2.5 pr-4 font-mono text-[11px] text-slate-500">
+                              {entry.actorEmail}
+                            </td>
+                            <td className="py-2.5 text-slate-700 dark:text-slate-300">
+                              {entry.summary}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             </div>
           )}

@@ -49,6 +49,15 @@ fs.writeFileSync(
 );
 fs.writeFileSync(path.join(funcDir, 'package.json'), JSON.stringify({ type: 'module' }));
 
+// Copy partitioned tenant snapshots so Vercel serverless cold-starts hydrate all tenants
+const snapshotSrc = path.join(root, 'seed-snapshots');
+const snapshotDest = path.join(funcDir, 'seed-snapshots');
+if (fs.existsSync(path.join(snapshotSrc, 'manifest.json'))) {
+  fs.cpSync(snapshotSrc, snapshotDest, { recursive: true });
+  const manifest = JSON.parse(fs.readFileSync(path.join(snapshotSrc, 'manifest.json'), 'utf-8'));
+  console.log(`Bundled ${manifest.tenantCount ?? 0} tenant snapshots into Vercel function.`);
+}
+
 // 3. Routing: /api/* -> function, everything else -> the SPA
 fs.writeFileSync(
   path.join(out, 'config.json'),

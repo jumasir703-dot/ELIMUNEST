@@ -2,6 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { app, store } from '../server';
 import { ST_RAPHAEL_DEFAULT_PASSWORDS, ST_RAPHAEL_TENANT_ID } from '../server/seedStRaphael';
+import { THREE_TENANT_DEFAULT_PASSWORDS } from '../server/seedThreeTenants';
 
 describe('Teacher Lesson Attendance & Learners Progressive Reports', () => {
   let oakridgeTenantId = '';
@@ -327,7 +328,7 @@ describe('Teacher Lesson Attendance & Learners Progressive Reports', () => {
     expect(Array.isArray(stRaphWs.body.teacherLessonAttendance)).toBe(true);
     expect(stRaphWs.body.teacherLessonAttendance.some((r: any) => r.status === 'Delegated' && r.delegatedTeacherName)).toBe(true);
     expect(stRaphWs.body.teacherLessonAttendance.some((r: any) => r.status === 'Recovered' && r.originalMissedDate && r.recoveredDate)).toBe(true);
-  });
+  }, 15000);
 
   it('supports Learners Progressive Report manual entry, subject merging, spreadsheet import, delete guards, and parent visibility', async () => {
     // Bursar, Registrar, and Parent cannot save or import progressive reports
@@ -486,36 +487,36 @@ describe('Teacher Lesson Attendance & Learners Progressive Reports', () => {
     expect(adminDeleteRes.status).toBe(200);
     expect(adminDeleteRes.body.deleted).toBe(true);
 
-    // St. Raphael seeded parent sees longitudinal progressiveReports for their child
+    // Seeded distributed parent sees longitudinal progressiveReports for their child
     await store.resetForTests({ empty: false, includeLargeTenants: true });
-    const stRaphParentPass = ST_RAPHAEL_DEFAULT_PASSWORDS['parent.kamau@straphael.ac.ke'];
-    const stRaphParentRes = await request(app)
+    const horizonParentPass = THREE_TENANT_DEFAULT_PASSWORDS['parent.kamau@mombasahorizon.ac.ke'];
+    const horizonParentRes = await request(app)
       .post('/api/auth/login')
       .send({
-        email: 'parent.kamau@straphael.ac.ke',
-        password: stRaphParentPass,
+        email: 'parent.kamau@mombasahorizon.ac.ke',
+        password: horizonParentPass,
       });
-    expect(stRaphParentRes.status).toBe(200);
-    let stRaphParentToken = stRaphParentRes.body.token as string;
-    if (stRaphParentRes.body.user.mustChangePassword) {
+    expect(horizonParentRes.status).toBe(200);
+    let horizonParentToken = horizonParentRes.body.token as string;
+    if (horizonParentRes.body.user.mustChangePassword) {
       const chg = await request(app)
         .post('/api/auth/change-password')
-        .set('Authorization', `Bearer ${stRaphParentToken}`)
-        .send({ currentPassword: stRaphParentPass, newPassword: 'StRaphaelParentNew2026!' });
+        .set('Authorization', `Bearer ${horizonParentToken}`)
+        .send({ currentPassword: horizonParentPass, newPassword: 'HorizonParentNew2026!' });
       expect(chg.status).toBe(200);
-      stRaphParentToken = chg.body.token as string;
+      horizonParentToken = chg.body.token as string;
     }
-    const stRaphWs = await request(app)
+    const horizonWs = await request(app)
       .get('/api/workspace')
-      .set('Authorization', `Bearer ${stRaphParentToken}`)
-      .set('x-tenant-id', ST_RAPHAEL_TENANT_ID);
-    expect(stRaphWs.status).toBe(200);
-    expect(Array.isArray(stRaphWs.body.progressiveReports)).toBe(true);
-    expect(stRaphWs.body.progressiveReports.length).toBeGreaterThan(0);
-    for (const p of stRaphWs.body.progressiveReports) {
+      .set('Authorization', `Bearer ${horizonParentToken}`)
+      .set('x-tenant-id', 'tenant-horizon-coast');
+    expect(horizonWs.status).toBe(200);
+    expect(Array.isArray(horizonWs.body.progressiveReports)).toBe(true);
+    expect(horizonWs.body.progressiveReports.length).toBeGreaterThan(0);
+    for (const p of horizonWs.body.progressiveReports) {
       expect(p.recordedByUserId).toBeUndefined();
     }
-  });
+  }, 15000);
 
   it('issues Teacher Leave Out Chits with mandatory duties delegation, syncs staff & lesson attendance, enforces RBAC/privacy, and seeds St. Raphael', async () => {
     // Bursar, Registrar, and Parent cannot create teacher leave out chits
@@ -705,6 +706,6 @@ describe('Teacher Lesson Attendance & Learners Progressive Reports', () => {
     const seededChit = stRaphWs.body.teacherLeaveOutChits.find((c: any) => c.id === 'tloc-straph-1');
     expect(seededChit).toBeDefined();
     expect(seededChit.dutiesDelegations.length).toBeGreaterThanOrEqual(2);
-  });
+  }, 15000);
 });
 

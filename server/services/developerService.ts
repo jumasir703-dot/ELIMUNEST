@@ -3,21 +3,31 @@ import {
   DEFAULT_TENANT_BRANDING,
   DEFAULT_TIER_LEARNER_CAPS,
   deriveSchoolEmailDomain,
+  isTenantAccessExpired,
+  normalizeTenantPlan,
   PUBLIC_EMAIL_DOMAINS,
   sanitizeSchoolEmailDomain,
+  type AccessPeriodUnit,
   type AdminAuditAction,
   type AdminAuditEntry,
   type AuthSessionInfo,
   type CurrencyCode,
   type DevImpersonationTarget,
   type DevPlatformTelemetry,
+  type DevSchoolGroupsOverview,
+  type DevSchoolGroupSummary,
+  type GroupAuditEntry,
   type PayeBand,
+  type PaymentMethod,
   type PayrollStatutoryRateSchedule,
+  type SchoolGroupPricingConfig,
+  type SchoolGroupStatus,
   type SubscriptionCycle,
   type Tenant,
   type TenantBranding,
   type TenantPlan,
   type TenantStatus,
+  type TenantSubscriptionPayment,
   type TenantUser,
   type UserRole,
   validatePasswordStrength,
@@ -29,11 +39,33 @@ import {
 } from '../middleware/adminAuth.ts';
 import { ConflictError, TenantStore } from '../store.ts';
 
-const ALLOWED_PLANS = new Set<TenantPlan>(['Starter', 'Growth', 'Enterprise']);
+const RAW_ACCEPTED_PLANS = new Set(['basic', 'standard', 'premium', 'starter', 'growth', 'enterprise']);
+function parseDeveloperPlan(raw?: string): TenantPlan | undefined {
+  if (raw === undefined) return undefined;
+  const norm = String(raw).trim().toLowerCase();
+  if (!RAW_ACCEPTED_PLANS.has(norm)) {
+    throw new ConflictError(`Unsupported subscription tier "${String(raw)}". Use Basic, Standard, or Premium.`, 400);
+  }
+  return normalizeTenantPlan(raw);
+}
 const ALLOWED_STATUSES = new Set<TenantStatus>(['Active', 'Trial', 'Suspended']);
 const ALLOWED_CYCLES = new Set<SubscriptionCycle>(['Monthly', 'Annual']);
 const ALLOWED_CURRENCIES = new Set<CurrencyCode>(['KES', 'USD']);
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/;
+
+const ALLOWED_ACCESS_UNITS = new Set<AccessPeriodUnit>([
+  'minutes',
+  'hours',
+  'days',
+  'months',
+  'years',
+]);
+const ALLOWED_PAYMENT_METHODS = new Set<PaymentMethod>([
+  'Mobile Money',
+  'Bank Transfer',
+  'Card',
+  'Cash',
+]);
 
 export interface DeveloperOnboardTenantPayload {
   name: string;
@@ -51,6 +83,11 @@ export interface DeveloperOnboardTenantPayload {
   learnerCap?: number;
   subscriptionCycle?: SubscriptionCycle;
   renewalDate?: string;
+  accessStartsAt?: string;
+  accessExpiresAt?: string;
+  accessDurationValue?: number;
+  accessDurationUnit?: AccessPeriodUnit;
+  autoFreezeOnExpiry?: boolean;
   branding?: Partial<TenantBranding>;
   adminFullName: string;
   adminEmail?: string;
@@ -151,10 +188,7 @@ export class PlatformDeveloperService {
       throw new ConflictError(`Unsupported currency "${String(currency)}".`, 400);
     }
 
-    const plan: TenantPlan = raw.plan || 'Growth';
-    if (!ALLOWED_PLANS.has(plan)) {
-      throw new ConflictError(`Unsupported subscription tier "${String(plan)}".`, 400);
-    }
+    const plan: TenantPlan = parseDeveloperPlan(raw.plan) || 'Standard';
 
     const status: TenantStatus = raw.status || 'Active';
     if (!ALLOWED_STATUSES.has(status)) {
@@ -220,6 +254,22 @@ export class PlatformDeveloperService {
     const oneTimePassword = customAdminPassword || generateOneTimePassword();
     const requireFirstLoginChange = !customAdminPassword;
 
+    if (
+      raw.accessDurationUnit !== undefined &&
+      !ALLOWED_ACCESS_UNITS.has(raw.accessDurationUnit)
+    ) {
+      throw new ConflictError(
+        `Unsupported access duration unit "${String(raw.accessDurationUnit)}".`,
+        400
+      );
+    }
+    if (
+      raw.accessDurationValue !== undefined &&
+      (!Number.isFinite(Number(raw.accessDurationValue)) || Number(raw.accessDurationValue) <= 0)
+    ) {
+      throw new ConflictError('Access period duration must be greater than zero.', 400);
+    }
+
     const tenant = this.store.createTenant({
       name,
       emailDomain,
@@ -232,6 +282,12 @@ export class PlatformDeveloperService {
       learnerCap,
       subscriptionCycle,
       renewalDate: raw.renewalDate,
+      accessStartsAt: raw.accessStartsAt,
+      accessExpiresAt: raw.accessExpiresAt,
+      accessDurationValue:
+        raw.accessDurationValue !== undefined ? Number(raw.accessDurationValue) : undefined,
+      accessDurationUnit: raw.accessDurationUnit,
+      autoFreezeOnExpiry: raw.autoFreezeOnExpiry,
       location: (raw.location || '').trim() || 'Nairobi, KE',
       contactEmail: (raw.contactEmail || '').trim() || finalAdminEmail,
       contactPhone: (raw.contactPhone || raw.adminPhone || '').trim() || '+254 700 000 000',
@@ -264,7 +320,7 @@ export class PlatformDeveloperService {
       'PROVISION_TENANT',
       tenant.id,
       tenant.name,
-      `Developer provisioned ${tenant.name} (@${emailDomain}) on ${plan} tier (cap: ${learnerCap} learners). Admin account created for ${finalAdminEmail} (${
+      `Developer provisioned ${tenant.name} (@${emailDomain}) on ${plan} tier (cap: ${learnerCap} learners, access until ${tenant.accessExpiresAt || tenant.renewalDate || 'N/A'}, auto-freeze: ${tenant.autoFreezeOnExpiry !== false ? 'ON' : 'OFF'}). Admin account created for ${finalAdminEmail} (${
         requireFirstLoginChange ? 'one-time password — change required on first login' : 'custom initial password set'
       }).`
     );
@@ -368,14 +424,14 @@ export class PlatformDeveloperService {
       learnerCap?: number;
       subscriptionCycle?: SubscriptionCycle;
       renewalDate?: string;
+      accessExpiresAt?: string;
+      autoFreezeOnExpiry?: boolean;
     }
   ): { tenant: Tenant; auditEntry: AdminAuditEntry } {
     const verified = this.assertDeveloperActor(actor);
     const current = this.store.getTenantById(tenantId);
 
-    if (patch.plan !== undefined && !ALLOWED_PLANS.has(patch.plan)) {
-      throw new ConflictError(`Unsupported subscription tier "${String(patch.plan)}".`, 400);
-    }
+    const parsedPlan = parseDeveloperPlan(patch.plan);
     if (patch.subscriptionCycle !== undefined && !ALLOWED_CYCLES.has(patch.subscriptionCycle)) {
       throw new ConflictError(`Unsupported billing cycle "${String(patch.subscriptionCycle)}".`, 400);
     }
@@ -387,10 +443,12 @@ export class PlatformDeveloperService {
     }
 
     const updated = this.store.updateTenantLifecycle(tenantId, {
-      plan: patch.plan,
+      plan: parsedPlan,
       learnerCap: patch.learnerCap,
       subscriptionCycle: patch.subscriptionCycle,
       renewalDate: patch.renewalDate,
+      accessExpiresAt: patch.accessExpiresAt,
+      autoFreezeOnExpiry: patch.autoFreezeOnExpiry,
     });
 
     const auditEntry = this.recordAudit(
@@ -398,16 +456,119 @@ export class PlatformDeveloperService {
       'UPDATE_SUBSCRIPTION',
       updated.id,
       updated.name,
-      `Updated subscription lifecycle (${current.plan} -> ${updated.plan}, cap: ${updated.learnerCap} learners, cycle: ${updated.subscriptionCycle}, renewal: ${updated.renewalDate || 'N/A'}).`
+      `Updated subscription lifecycle (${current.plan} -> ${updated.plan}, cap: ${updated.learnerCap} learners, cycle: ${updated.subscriptionCycle}, access expires: ${updated.accessExpiresAt || updated.renewalDate || 'N/A'}).`
     );
 
     return { tenant: updated, auditEntry };
   }
 
+  updateTenantDetails(
+    actor: TenantUser,
+    tenantId: string,
+    patch: {
+      name?: string;
+      location?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      postalAddress?: string;
+    }
+  ): { tenant: Tenant; auditEntry: AdminAuditEntry } {
+    const verified = this.assertDeveloperActor(actor);
+    const current = this.store.getTenantById(tenantId);
+    const previousName = current.name;
+
+    const updated = this.store.updateTenantDetails(tenantId, patch);
+    const summary =
+      previousName !== updated.name
+        ? `Renamed school tenant "${previousName}" -> "${updated.name}" (${updated.location}).`
+        : `Updated identity metadata for ${updated.name} (${updated.location}).`;
+
+    const auditEntry = this.recordAudit(
+      verified,
+      'UPDATE_TENANT_DETAILS',
+      updated.id,
+      updated.name,
+      summary
+    );
+
+    return { tenant: updated, auditEntry };
+  }
+
+  recordSubscriptionPayment(
+    actor: TenantUser,
+    tenantId: string,
+    payload: {
+      amount: number;
+      currency?: CurrencyCode;
+      method?: PaymentMethod;
+      reference: string;
+      durationValue?: number;
+      durationUnit?: AccessPeriodUnit;
+      accessExpiresAt?: string;
+      notes?: string;
+      plan?: TenantPlan;
+      subscriptionCycle?: SubscriptionCycle;
+    }
+  ): { tenant: Tenant; payment: TenantSubscriptionPayment; auditEntry: AdminAuditEntry } {
+    const verified = this.assertDeveloperActor(actor);
+    const method: PaymentMethod = payload.method || 'Mobile Money';
+    if (!ALLOWED_PAYMENT_METHODS.has(method)) {
+      throw new ConflictError(`Unsupported payment method "${String(method)}".`, 400);
+    }
+    if (payload.currency !== undefined && !ALLOWED_CURRENCIES.has(payload.currency)) {
+      throw new ConflictError(`Unsupported currency "${String(payload.currency)}".`, 400);
+    }
+    if (
+      payload.durationUnit !== undefined &&
+      !ALLOWED_ACCESS_UNITS.has(payload.durationUnit)
+    ) {
+      throw new ConflictError(`Unsupported duration unit "${String(payload.durationUnit)}".`, 400);
+    }
+    const parsedPlan = parseDeveloperPlan(payload.plan);
+    if (
+      payload.subscriptionCycle !== undefined &&
+      !ALLOWED_CYCLES.has(payload.subscriptionCycle)
+    ) {
+      throw new ConflictError(
+        `Unsupported billing cycle "${String(payload.subscriptionCycle)}".`,
+        400
+      );
+    }
+
+    const { tenant, payment } = this.store.recordTenantSubscriptionPayment(tenantId, {
+      amount: Number(payload.amount),
+      currency: payload.currency,
+      method,
+      reference: payload.reference,
+      durationValue: payload.durationValue !== undefined ? Number(payload.durationValue) : undefined,
+      durationUnit: payload.durationUnit,
+      accessExpiresAt: payload.accessExpiresAt,
+      notes: payload.notes,
+      plan: parsedPlan,
+      subscriptionCycle: payload.subscriptionCycle,
+      recordedBy: verified.email,
+    });
+
+    const auditEntry = this.recordAudit(
+      verified,
+      'SUBSCRIPTION_PAYMENT_RESTORE',
+      tenant.id,
+      tenant.name,
+      `Recorded subscription payment ${payment.currency} ${payment.amount.toLocaleString()} (${payment.method}, Ref: ${payment.reference}) for ${tenant.name}. Extended access (${payment.periodLabel}) until ${payment.newExpiresAt}; workspace active.`
+    );
+
+    return { tenant, payment, auditEntry };
+  }
+
   toggleKillSwitch(
     actor: TenantUser,
     tenantId: string,
-    payload: { status: TenantStatus; reason?: string }
+    payload: {
+      status: TenantStatus;
+      reason?: string;
+      accessExpiresAt?: string;
+      disableAutoFreeze?: boolean;
+    }
   ): { tenant: Tenant; auditEntry: AdminAuditEntry } {
     const verified = this.assertDeveloperActor(actor);
     const current = this.store.getTenantById(tenantId);
@@ -415,10 +576,24 @@ export class PlatformDeveloperService {
       throw new ConflictError(`Unsupported status "${String(payload.status)}".`, 400);
     }
 
+    if (
+      payload.status !== 'Suspended' &&
+      !payload.accessExpiresAt &&
+      !payload.disableAutoFreeze &&
+      isTenantAccessExpired(current)
+    ) {
+      throw new ConflictError(
+        `${current.name}'s access period has lapsed (${current.accessExpiresAt || current.renewalDate}). Record a subscription payment or set a new future expiry date before restoring access.`,
+        400
+      );
+    }
+
     const updated = this.store.updateTenantLifecycle(tenantId, {
       status: payload.status,
       suspensionReason: payload.reason,
       suspendedBy: verified.email,
+      ...(payload.accessExpiresAt ? { accessExpiresAt: payload.accessExpiresAt } : {}),
+      ...(payload.disableAutoFreeze ? { autoFreezeOnExpiry: false } : {}),
     });
 
     const action: AdminAuditAction =
@@ -541,14 +716,18 @@ export class PlatformDeveloperService {
     return { auditEntry };
   }
 
-  exportDatabaseSnapshot(actor: TenantUser) {
+  exportDatabaseSnapshot(actor: TenantUser, tenantId?: string) {
     this.assertDeveloperActor(actor);
+    if (tenantId && tenantId.trim()) {
+      return this.store.exportTenantBackup(tenantId);
+    }
     return this.store.exportDatabaseState();
   }
 
   restoreDatabaseSnapshot(
     actor: TenantUser,
-    rawSnapshot: unknown
+    rawSnapshot: unknown,
+    mode?: 'replace' | 'merge'
   ): {
     restoredTenants: number;
     restoredUsers: number;
@@ -556,13 +735,13 @@ export class PlatformDeveloperService {
     auditEntry: AdminAuditEntry;
   } {
     const verified = this.assertDeveloperActor(actor);
-    const summary = this.store.restoreDatabaseState(rawSnapshot);
+    const summary = this.store.restoreDatabaseState(rawSnapshot, mode ? { mode } : undefined);
     const auditEntry = this.recordAudit(
       verified,
       'RESTORE_DATABASE',
       'platform',
       'Platform Database Snapshot',
-      `Developer restored full database snapshot (${summary.restoredTenants} tenants, ${summary.restoredUsers} accounts, ${summary.restoredStudents} learners).`
+      `Developer restored database snapshot (${summary.restoredTenants} tenants, ${summary.restoredUsers} accounts, ${summary.restoredStudents} learners).`
     );
     return { ...summary, auditEntry };
   }
@@ -601,5 +780,161 @@ export class PlatformDeveloperService {
       `Developer updated statutory payroll schedule "${schedule.label}" (effective ${schedule.effectiveFrom}, currency ${schedule.currency}).`
     );
     return { schedule, auditEntry };
+  }
+
+  // =========================================================================
+  // School Groups Layer (Developer Panel)
+  // =========================================================================
+
+  listSchoolGroups(actor: TenantUser): DevSchoolGroupsOverview {
+    this.assertDeveloperActor(actor);
+    return this.store.listSchoolGroupsOverview();
+  }
+
+  createSchoolGroup(
+    actor: TenantUser,
+    payload: {
+      name: string;
+      description?: string;
+      headquarters?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      tenantIds?: string[];
+      directorUserIds?: string[];
+      pricing?: Partial<SchoolGroupPricingConfig>;
+      status?: SchoolGroupStatus;
+    }
+  ): { summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry } {
+    const verified = this.assertDeveloperActor(actor);
+    const result = this.store.createSchoolGroup(verified, payload);
+    this.recordAudit(
+      verified,
+      'CREATE_SCHOOL_GROUP',
+      result.summary.group.id,
+      result.summary.group.name,
+      result.auditEntry.summary
+    );
+    return result;
+  }
+
+  updateSchoolGroup(
+    actor: TenantUser,
+    groupId: string,
+    patch: {
+      name?: string;
+      description?: string;
+      headquarters?: string;
+      contactEmail?: string;
+      contactPhone?: string;
+      status?: SchoolGroupStatus;
+      pricing?: Partial<SchoolGroupPricingConfig>;
+    }
+  ): { summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry } {
+    const verified = this.assertDeveloperActor(actor);
+    const result = this.store.updateSchoolGroup(verified, groupId, patch);
+    this.recordAudit(
+      verified,
+      patch.pricing && !patch.name && !patch.status ? 'UPDATE_GROUP_BILLING' : 'UPDATE_SCHOOL_GROUP',
+      result.summary.group.id,
+      result.summary.group.name,
+      result.auditEntry.summary
+    );
+    return result;
+  }
+
+  setSchoolGroupTenants(
+    actor: TenantUser,
+    groupId: string,
+    tenantIds: string[]
+  ): { summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry } {
+    const verified = this.assertDeveloperActor(actor);
+    const result = this.store.setSchoolGroupTenants(verified, groupId, tenantIds);
+    this.recordAudit(
+      verified,
+      'UPDATE_GROUP_SCHOOLS',
+      result.summary.group.id,
+      result.summary.group.name,
+      result.auditEntry.summary
+    );
+    return result;
+  }
+
+  async inviteGroupDirector(
+    actor: TenantUser,
+    groupId: string,
+    payload: {
+      fullName: string;
+      email: string;
+      phone?: string;
+      password?: string;
+      requirePasswordChange?: boolean;
+    }
+  ): Promise<{
+    director: TenantUser;
+    oneTimePassword: string;
+    summary: DevSchoolGroupSummary;
+    auditEntry: GroupAuditEntry;
+  }> {
+    const verified = this.assertDeveloperActor(actor);
+    const result = await this.store.inviteGroupDirector(verified, groupId, payload);
+    this.recordAudit(
+      verified,
+      'INVITE_GROUP_DIRECTOR',
+      result.summary.group.id,
+      result.summary.group.name,
+      result.auditEntry.summary
+    );
+    return result;
+  }
+
+  setSchoolGroupDirectors(
+    actor: TenantUser,
+    groupId: string,
+    directorUserIds: string[]
+  ): { summary: DevSchoolGroupSummary; auditEntry: GroupAuditEntry } {
+    const verified = this.assertDeveloperActor(actor);
+    const result = this.store.setSchoolGroupDirectors(verified, groupId, directorUserIds);
+    this.recordAudit(
+      verified,
+      'ASSIGN_GROUP_DIRECTOR',
+      result.summary.group.id,
+      result.summary.group.name,
+      result.auditEntry.summary
+    );
+    return result;
+  }
+
+  updateGroupDirectorStatus(
+    actor: TenantUser,
+    userId: string,
+    status: 'Active' | 'Disabled'
+  ): { director: TenantUser; auditEntry: GroupAuditEntry } {
+    const verified = this.assertDeveloperActor(actor);
+    const result = this.store.updateGroupDirectorStatus(verified, userId, status);
+    this.recordAudit(
+      verified,
+      'UPDATE_GROUP_DIRECTOR_ACCESS',
+      'group-directors',
+      result.director.fullName,
+      result.auditEntry.summary
+    );
+    return result;
+  }
+
+  async resetGroupDirectorPassword(
+    actor: TenantUser,
+    userId: string,
+    payload: { newPassword?: string; requirePasswordChange?: boolean } = {}
+  ): Promise<{ director: TenantUser; oneTimePassword: string; auditEntry: GroupAuditEntry }> {
+    const verified = this.assertDeveloperActor(actor);
+    const result = await this.store.resetGroupDirectorPassword(verified, userId, payload);
+    this.recordAudit(
+      verified,
+      'UPDATE_GROUP_DIRECTOR_ACCESS',
+      'group-directors',
+      result.director.fullName,
+      result.auditEntry.summary
+    );
+    return result;
   }
 }

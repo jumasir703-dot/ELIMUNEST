@@ -27,6 +27,7 @@ import {
   type FeeVoteline,
   type FeeWaiverRecord,
   type FinanceAuditEntry,
+  type GroupAuditEntry,
   type IndependentVotelineItem,
   type LeaveOutChit,
   type LearnerProgressiveEntry,
@@ -42,6 +43,7 @@ import {
   type RecordOfWork,
   type SchemeOfWork,
   type SchoolExpense,
+  type SchoolGroup,
   type StaffAttendanceRecord,
   type Student,
   type TeacherLeaveOutChit,
@@ -65,6 +67,8 @@ import {
   buildStRaphaelSeedData,
   ST_RAPHAEL_TENANT_ID,
 } from './seedStRaphael.ts';
+import { distributeStRaphaelIntoThreeTenantsIfNeeded } from './seedThreeTenants.ts';
+import { distributeIntoTwelveSchoolsIfNeeded } from './seedTwelveTenants.ts';
 
 export function buildDefaultNonTeachingStaff(
   slug: string,
@@ -304,6 +308,8 @@ export interface DatabaseState {
   lessonNotes?: LessonNote[];
   adminAuditLogs: AdminAuditEntry[];
   lifecycleAuditLogs?: LifecycleAuditEntry[];
+  schoolGroups?: SchoolGroup[];
+  groupAuditLogs?: GroupAuditEntry[];
 }
 
 export const DEFAULT_STATUTORY_RATE_SCHEDULES: PayrollStatutoryRateSchedule[] = [
@@ -880,6 +886,8 @@ export function createEmptyDatabase(): DatabaseState {
     lessonNotes: [],
     adminAuditLogs: [],
     lifecycleAuditLogs: [],
+    schoolGroups: [],
+    groupAuditLogs: [],
   };
 }
 
@@ -906,7 +914,7 @@ export async function createSeedDatabase(options?: {
       academicYear: '2026–2027',
       currentTerm: 'Term 1',
       currency: 'KES',
-      plan: 'Enterprise',
+      plan: 'Premium',
       status: 'Active',
       learnerCap: 2500,
       subscriptionCycle: 'Annual',
@@ -1031,7 +1039,7 @@ export async function createSeedDatabase(options?: {
       academicYear: '2026–2027',
       currentTerm: 'Term 1',
       currency: 'KES',
-      plan: 'Growth',
+      plan: 'Standard',
       status: 'Active',
       learnerCap: 600,
       subscriptionCycle: 'Annual',
@@ -1091,7 +1099,7 @@ export async function createSeedDatabase(options?: {
       academicYear: '2026–2027',
       currentTerm: 'Term 1',
       currency: 'KES',
-      plan: 'Enterprise',
+      plan: 'Premium',
       status: 'Active',
       learnerCap: 2500,
       subscriptionCycle: 'Monthly',
@@ -2760,58 +2768,91 @@ export async function createSeedDatabase(options?: {
     voucherCounters[ST_RAPHAEL_TENANT_ID] = stRaphael.counters.voucher;
   }
 
+  const state: DatabaseState = {
+    tenants,
+    users,
+    academicYears,
+    academicTerms,
+    mpesaWebhookHashes,
+    mpesaTransactions,
+    students,
+    admissions,
+    timetable,
+    attendance,
+    staffAttendance: [],
+    teacherLessonAttendance,
+    leaveOutChits,
+    teacherLeaveOutChits,
+    examCycles,
+    examResults,
+    progressiveReports,
+    feeStructures,
+    invoices,
+    creditNotes: [],
+    feeWaivers,
+    independentVotelines,
+    expenses,
+    etimsChecks,
+    reconciliationLines,
+    payrollEntries,
+    budgets,
+    approvalRecords,
+    financeAuditLogs: [],
+    statutoryRateSchedules: DEFAULT_STATUTORY_RATE_SCHEDULES.map((s) => ({
+      ...s,
+      payeBands: s.payeBands.map((b) => ({ ...b })),
+    })),
+    receiptCounters,
+    studentCounters,
+    invoiceCounters,
+    admissionCounters,
+    voucherCounters,
+    creditNoteCounters: {},
+    announcements,
+    messages,
+    whatsappDispatches: [],
+    notifications,
+    schemesOfWork,
+    lessonPlans,
+    recordsOfWork,
+    lessonNotes,
+    adminAuditLogs: [],
+    lifecycleAuditLogs: [],
+    schoolGroups: [],
+    groupAuditLogs: [],
+  };
+
+  if (includeLargeTenants) {
+    const distributed = distributeStRaphaelIntoThreeTenantsIfNeeded(state, {
+      periodTimes: PERIOD_TIMES,
+      statutorySchedules: DEFAULT_STATUTORY_RATE_SCHEDULES,
+      computeStatutoryDeductions,
+      hashWebhook,
+      mustChangePassword: process.env.NODE_ENV === 'production',
+    });
+    if (distributed.credentials.length > 0) {
+      devCredentials.push(...distributed.credentials);
+    }
+    const twelveSchools = distributeIntoTwelveSchoolsIfNeeded(state, {
+      periodTimes: PERIOD_TIMES,
+      statutorySchedules: DEFAULT_STATUTORY_RATE_SCHEDULES,
+      computeStatutoryDeductions,
+      hashWebhook,
+      mustChangePassword: process.env.NODE_ENV === 'production',
+    });
+    if (twelveSchools.credentials.length > 0) {
+      const existingCredEmails = new Set(devCredentials.map((c) => c.email.toLowerCase()));
+      for (const cred of twelveSchools.credentials) {
+        if (!existingCredEmails.has(cred.email.toLowerCase())) {
+          devCredentials.push(cred);
+          existingCredEmails.add(cred.email.toLowerCase());
+        }
+      }
+    }
+  }
+
   return {
     devCredentials,
-    state: {
-      tenants,
-      users,
-      academicYears,
-      academicTerms,
-      mpesaWebhookHashes,
-      mpesaTransactions,
-      students,
-      admissions,
-      timetable,
-      attendance,
-      staffAttendance: [],
-      teacherLessonAttendance,
-      leaveOutChits,
-      teacherLeaveOutChits,
-      examCycles,
-      examResults,
-      progressiveReports,
-      feeStructures,
-      invoices,
-      creditNotes: [],
-      feeWaivers,
-      independentVotelines,
-      expenses,
-      etimsChecks,
-      reconciliationLines,
-      payrollEntries,
-      budgets,
-      approvalRecords,
-      financeAuditLogs: [],
-      statutoryRateSchedules: DEFAULT_STATUTORY_RATE_SCHEDULES.map((s) => ({
-        ...s,
-        payeBands: s.payeBands.map((b) => ({ ...b })),
-      })),
-      receiptCounters,
-      studentCounters,
-      invoiceCounters,
-      admissionCounters,
-      voucherCounters,
-      creditNoteCounters: {},
-      announcements,
-      messages,
-      whatsappDispatches: [],
-      notifications,
-      schemesOfWork,
-      lessonPlans,
-      recordsOfWork,
-      lessonNotes,
-      adminAuditLogs: [],
-      lifecycleAuditLogs: [],
-    },
+    state,
   };
 }

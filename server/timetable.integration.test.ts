@@ -20,7 +20,7 @@ describe('timetable: lesson cards -> constraints -> solver (through TenantStore)
       curriculum: 'Kenyan CBC',
       academicYear: '2026–2027',
       currentTerm: 'Term 1',
-      plan: 'Growth',
+      plan: 'Standard',
       location: 'Eldoret, KE',
       grades: ['Grade 7', 'Grade 8'],
       subjects: ['Mathematics', 'English', 'Kiswahili', 'Integrated Science', 'Social Studies'],

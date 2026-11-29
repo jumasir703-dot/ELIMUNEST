@@ -202,6 +202,35 @@ export function TimetableModule({
   );
   const [customSubjectInput, setCustomSubjectInput] = useState('');
   const [teacherSaving, setTeacherSaving] = useState(false);
+  const [teacherSearch, setTeacherSearch] = useState('');
+  const [teacherPage, setTeacherPage] = useState(1);
+  const TEACHERS_PAGE_SIZE = 50;
+
+  const filteredTeachersList = useMemo(() => {
+    const q = teacherSearch.trim().toLowerCase();
+    if (!q) return tenant.teachers;
+    return tenant.teachers.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.department.toLowerCase().includes(q) ||
+        t.email.toLowerCase().includes(q) ||
+        t.subjects.some((s) => s.toLowerCase().includes(q))
+    );
+  }, [tenant.teachers, teacherSearch]);
+
+  const teacherTotalPages = Math.max(
+    1,
+    Math.ceil(filteredTeachersList.length / TEACHERS_PAGE_SIZE)
+  );
+  const safeTeacherPage = Math.min(teacherPage, teacherTotalPages);
+  const paginatedTeachers = useMemo(
+    () =>
+      filteredTeachersList.slice(
+        (safeTeacherPage - 1) * TEACHERS_PAGE_SIZE,
+        safeTeacherPage * TEACHERS_PAGE_SIZE
+      ),
+    [filteredTeachersList, safeTeacherPage]
+  );
 
   const activeToolbarStreams = useMemo(
     () => getStreamsForGrade(tenant, selectedGrade),
@@ -1705,6 +1734,23 @@ export function TimetableModule({
                   Generate Now
                 </button>
               </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
+                <input
+                  type="search"
+                  value={teacherSearch}
+                  onChange={(e) => {
+                    setTeacherSearch(e.target.value);
+                    setTeacherPage(1);
+                  }}
+                  placeholder="Search teachers by name, department, email, or subject..."
+                  className="w-full max-w-sm rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                />
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  Showing {filteredTeachersList.length === 0 ? 0 : (safeTeacherPage - 1) * TEACHERS_PAGE_SIZE + 1}–
+                  {Math.min(safeTeacherPage * TEACHERS_PAGE_SIZE, filteredTeachersList.length)} of{' '}
+                  {filteredTeachersList.length} teachers
+                </span>
+              </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
@@ -1718,7 +1764,7 @@ export function TimetableModule({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {tenant.teachers.map((t) => {
+                    {paginatedTeachers.map((t) => {
                       const load = teacherWeeklyLoad.get(t.id) || 0;
                       const classes = t.assignedClasses || [];
                       return (
@@ -1785,6 +1831,31 @@ export function TimetableModule({
                   </tbody>
                 </table>
               </div>
+              {teacherTotalPages > 1 && (
+                <div className="flex items-center justify-between border-t border-slate-200 px-4 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                  <span>
+                    Page {safeTeacherPage} of {teacherTotalPages}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={safeTeacherPage <= 1}
+                      onClick={() => setTeacherPage((p) => Math.max(1, p - 1))}
+                      className="rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safeTeacherPage >= teacherTotalPages}
+                      onClick={() => setTeacherPage((p) => Math.min(teacherTotalPages, p + 1))}
+                      className="rounded-lg border border-slate-200 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Kenyan CBC Curriculum Subjects & Coverage Readiness by Level */}

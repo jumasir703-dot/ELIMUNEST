@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  AccessPeriodUnit,
   AdminAuditAction,
   AdminAuditEntry,
   CurrencyCode,
@@ -10,14 +11,21 @@ import type {
   TenantPlan,
   TenantStatus,
 } from '../../src/shared/types.ts';
-import { DEFAULT_TENANT_BRANDING } from '../../src/shared/types.ts';
+import { DEFAULT_TENANT_BRANDING, normalizeTenantPlan } from '../../src/shared/types.ts';
 import type { AdminActor } from '../middleware/adminAuth.ts';
 import { isPrivilegedAdminRole } from '../middleware/adminAuth.ts';
 import { ConflictError, TenantStore } from '../store.ts';
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/;
 const ALLOWED_CURRENCIES = new Set<CurrencyCode>(['KES', 'USD']);
-const ALLOWED_PLANS = new Set<TenantPlan>(['Starter', 'Enterprise', 'Growth']);
+const RAW_ACCEPTED_PLANS = new Set(['basic', 'standard', 'premium', 'starter', 'growth', 'enterprise']);
+function parseAdminPlan(raw?: string): TenantPlan | undefined {
+  if (raw === undefined) return undefined;
+  if (!RAW_ACCEPTED_PLANS.has(String(raw).trim().toLowerCase())) {
+    throw new ConflictError(`Unsupported plan "${String(raw)}". Use Basic, Standard, or Premium.`, 400);
+  }
+  return normalizeTenantPlan(raw);
+}
 const ALLOWED_STATUSES = new Set<TenantStatus>(['Active', 'Trial', 'Suspended']);
 const LOGO_DATA_URI_RE =
   /^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/i;
@@ -42,6 +50,10 @@ export interface ProvisionTenantPayload {
   rooms?: string[];
   leadTeacherName?: string;
   leadTeacherEmail?: string;
+  accessExpiresAt?: string;
+  accessDurationValue?: number;
+  accessDurationUnit?: AccessPeriodUnit;
+  autoFreezeOnExpiry?: boolean;
 }
 
 export interface UpdateTenantMetadataPayload {
@@ -248,14 +260,22 @@ export class PlatformAdminService {
 
   listAuditLogs(actor: AdminActor, limit = 50): AdminAuditEntry[] {
     const verified = this.assertAuthorized(actor);
-    const logs = this.repository.listAdminAuditLogs(limit);
     if (verified.role === 'Developer') {
-      return logs;
+      return this.repository.listAdminAuditLogs(limit);
     }
     if (!verified.tenantId || verified.tenantId === 'platform') {
       return [];
     }
-    return logs.filter((entry) => entry.tenantId === verified.tenantId);
+    const safeLimit = Math.max(1, Math.min(250, Math.round(limit)));
+    const pool = this.repository.listAdminAuditLogs(Math.max(safeLimit, 300));
+    return pool
+      .filter(
+        (entry) =>
+          entry.tenantId === verified.tenantId &&
+          entry.action !== 'IMPERSONATE_START' &&
+          entry.action !== 'IMPERSONATE_END'
+      )
+      .slice(0, safeLimit);
   }
 
   async provisionTenant(
@@ -281,10 +301,7 @@ export class PlatformAdminService {
       throw new ConflictError(`Unsupported currency "${String(currency)}". Supported: KES, USD.`, 400);
     }
 
-    const plan = rawInput.plan || 'Growth';
-    if (!ALLOWED_PLANS.has(plan)) {
-      throw new ConflictError(`Unsupported SaaS plan "${String(plan)}".`, 400);
-    }
+    const plan = parseAdminPlan(rawInput.plan) || 'Standard';
 
     const status = rawInput.status || 'Active';
     if (!ALLOWED_STATUSES.has(status)) {
@@ -330,6 +347,13 @@ export class PlatformAdminService {
       rooms: sanitizeStringArray(rawInput.rooms),
       leadTeacherName: (rawInput.leadTeacherName || '').trim() || 'Principal Admin',
       leadTeacherEmail: (rawInput.leadTeacherEmail || '').trim() || 'principal@school.ac.ke',
+      accessExpiresAt: rawInput.accessExpiresAt,
+      accessDurationValue:
+        rawInput.accessDurationValue !== undefined
+          ? Number(rawInput.accessDurationValue)
+          : undefined,
+      accessDurationUnit: rawInput.accessDurationUnit,
+      autoFreezeOnExpiry: rawInput.autoFreezeOnExpiry,
     });
 
     await this.repository.provisionTenantAdminAccount(
@@ -366,15 +390,13 @@ export class PlatformAdminService {
     if (rawPatch.currency !== undefined && !ALLOWED_CURRENCIES.has(rawPatch.currency)) {
       throw new ConflictError(`Unsupported currency "${String(rawPatch.currency)}".`, 400);
     }
-    if (rawPatch.plan !== undefined && !ALLOWED_PLANS.has(rawPatch.plan)) {
-      throw new ConflictError(`Unsupported plan "${String(rawPatch.plan)}".`, 400);
-    }
+    const normalizedPlan = parseAdminPlan(rawPatch.plan);
     if (rawPatch.status !== undefined && !ALLOWED_STATUSES.has(rawPatch.status)) {
       throw new ConflictError(`Unsupported status "${String(rawPatch.status)}".`, 400);
     }
     if (
       verifiedActor.role !== 'Developer' &&
-      ((rawPatch.plan !== undefined && rawPatch.plan !== existing.plan) ||
+      ((normalizedPlan !== undefined && normalizedPlan !== existing.plan) ||
         (rawPatch.status !== undefined && rawPatch.status !== (existing.status || 'Active')))
     ) {
       throw new ConflictError(
@@ -414,7 +436,7 @@ export class PlatformAdminService {
       contactEmail: rawPatch.contactEmail?.trim(),
       contactPhone: rawPatch.contactPhone?.trim(),
       postalAddress: rawPatch.postalAddress?.trim(),
-      plan: rawPatch.plan,
+      plan: normalizedPlan,
       status: rawPatch.status,
       branding: validatedBranding,
       addTeacher: rawPatch.addTeacher,
@@ -473,15 +495,13 @@ export class PlatformAdminService {
     if (rawInput.currency !== undefined && !ALLOWED_CURRENCIES.has(rawInput.currency)) {
       throw new ConflictError(`Unsupported currency "${String(rawInput.currency)}".`, 400);
     }
-    if (rawInput.plan !== undefined && !ALLOWED_PLANS.has(rawInput.plan)) {
-      throw new ConflictError(`Unsupported plan "${String(rawInput.plan)}".`, 400);
-    }
+    const normalizedPlan = parseAdminPlan(rawInput.plan);
     if (rawInput.status !== undefined && !ALLOWED_STATUSES.has(rawInput.status)) {
       throw new ConflictError(`Unsupported status "${String(rawInput.status)}".`, 400);
     }
     if (
       verifiedActor.role !== 'Developer' &&
-      ((rawInput.plan !== undefined && rawInput.plan !== existing.plan) ||
+      ((normalizedPlan !== undefined && normalizedPlan !== existing.plan) ||
         (rawInput.status !== undefined && rawInput.status !== (existing.status || 'Active')))
     ) {
       throw new ConflictError(
@@ -521,7 +541,7 @@ export class PlatformAdminService {
       academicYear: rawInput.academicYear?.trim(),
       currentTerm: rawInput.currentTerm?.trim(),
       currency: rawInput.currency,
-      plan: rawInput.plan,
+      plan: normalizedPlan,
       status: rawInput.status,
       branding: validatedBranding,
     });

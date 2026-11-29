@@ -211,20 +211,20 @@ export function GlobalSearchModal({
         if (e.target === e.currentTarget) onClose();
       }}
       onKeyDown={handleKeyDown}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/55 px-3 pt-10 pb-6 backdrop-blur-[2px] sm:px-6 sm:pt-16 no-print"
+      className="fixed inset-0 z-[70] flex items-start justify-center bg-slate-950/55 px-2.5 pt-3 pb-3 backdrop-blur-[2px] sm:px-6 sm:pt-16 sm:pb-6 no-print"
     >
-      <div className="flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex max-h-[90dvh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl sm:max-h-[82vh] dark:border-slate-800 dark:bg-slate-900">
         {/* Search Input Header */}
-        <div className="flex items-center gap-3 border-b border-slate-200 px-4 py-3.5 dark:border-slate-800">
+        <div className="flex shrink-0 items-center gap-2.5 border-b border-slate-200 px-3.5 py-3 sm:gap-3 sm:px-4 sm:py-3.5 dark:border-slate-800">
           <Search className="h-5 w-5 shrink-0 text-slate-400" />
           <input
             ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search learners, staff, invoices, M-Pesa receipts, report cards, leave chits, schemes, or any screen..."
+            placeholder="Search learners, staff, receipts, schemes, or screens..."
             aria-label="Search everything in the system"
-            className="min-w-0 flex-1 bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-500"
+            className="min-w-0 flex-1 bg-transparent text-base text-slate-900 placeholder:text-slate-400 focus:outline-none sm:text-sm dark:text-slate-100 dark:placeholder:text-slate-500"
           />
           {query && (
             <button
@@ -234,7 +234,7 @@ export function GlobalSearchModal({
                 inputRef.current?.focus();
               }}
               aria-label="Clear search query"
-              className="rounded-md px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              className="shrink-0 rounded-md px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
             >
               Clear
             </button>
@@ -243,14 +243,14 @@ export function GlobalSearchModal({
             type="button"
             onClick={onClose}
             aria-label="Close search"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-700 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-50 hover:text-slate-700 sm:h-8 sm:w-8 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Category Segmented Controls */}
-        <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-4 py-2 dark:border-slate-800 dark:bg-slate-950/60">
+        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-3 py-2 sm:px-4 dark:border-slate-800 dark:bg-slate-950/60">
           {visibleTabs.map((tab) => {
             const active = activeCategory === tab.id;
             const count = countsByCategory[tab.id];
@@ -378,9 +378,9 @@ export function GlobalSearchModal({
                   </button>
 
                   {/* Inline Quick-Jump Controls */}
-                  <div className="flex shrink-0 items-center gap-2 pl-11 sm:pl-0">
+                  <div className="flex flex-wrap items-center gap-1.5 pl-11 sm:shrink-0 sm:gap-2 sm:pl-0">
                     {item.secondaryActions && item.secondaryActions.length > 0 && (
-                      <div className="flex items-center gap-1 border-r border-slate-200 pr-2 dark:border-slate-700">
+                      <div className="flex flex-wrap items-center gap-1 sm:border-r sm:border-slate-200 sm:pr-2 dark:sm:border-slate-700">
                         {item.secondaryActions.map((act) => (
                           <button
                             key={act.label}
@@ -397,7 +397,7 @@ export function GlobalSearchModal({
                       type="button"
                       onClick={() => executeSelect(item)}
                       aria-label={`Open ${item.title}`}
-                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-colors sm:py-1 ${
                         isSelected
                           ? 'bg-blue-600 text-white hover:bg-blue-700'
                           : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
@@ -414,8 +414,8 @@ export function GlobalSearchModal({
         </div>
 
         {/* Footer Keyboard Hints */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-4 py-2.5 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-3.5 py-2 text-[11px] text-slate-500 sm:px-4 sm:py-2.5 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+          <div className="hidden flex-wrap items-center gap-x-4 gap-y-1 sm:flex">
             <span>
               <strong className="font-semibold text-slate-700 dark:text-slate-300">↑↓</strong>{' '}
               Navigate
@@ -429,7 +429,7 @@ export function GlobalSearchModal({
               Close
             </span>
           </div>
-          <span className="font-mono tabular-nums">
+          <span className="truncate font-mono tabular-nums">
             {query.trim()
               ? `${countsByCategory.all} match${countsByCategory.all === 1 ? '' : 'es'} across ${workspace.tenant.name}`
               : `${catalog.length} indexed items`}

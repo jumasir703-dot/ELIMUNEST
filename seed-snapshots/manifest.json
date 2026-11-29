@@ -1,0 +1,238 @@
+{
+  "formatVersion": 2,
+  "exportedAt": "2026-11-29T13:49:26.777Z",
+  "platformFile": "platform.json.gz",
+  "platformSha256": "d5f2f677fa067a5dde8d3eec22830d5b3f2a332608af509bca6f9b0fb6277706",
+  "platformCompressedBytes": 1046,
+  "tenantCount": 12,
+  "tenants": [
+    {
+      "id": "tenant-oakridge",
+      "name": "Oakridge Preparatory Academy",
+      "slug": "oakridge-prep",
+      "status": "Active",
+      "file": "tenants/tenant-oakridge.json.gz",
+      "sha256": "ac5f8408a7e837f90ef6adf21ba4a7743a6944179f32090f181db62c7c715215",
+      "uncompressedBytes": 4236047,
+      "compressedBytes": 192757,
+      "counts": {
+        "users": 8,
+        "students": 622,
+        "teachers": 92,
+        "invoices": 729,
+        "examResults": 5264,
+        "timetable": 762,
+        "payrollEntries": 244
+      }
+    },
+    {
+      "id": "tenant-westfield",
+      "name": "Westfield STEM High",
+      "slug": "westfield-stem",
+      "status": "Active",
+      "file": "tenants/tenant-westfield.json.gz",
+      "sha256": "8152d493b69f5f0689d58e2cafcc11a7c6ca40b9d1afdd7adea69a41905a4885",
+      "uncompressedBytes": 3874611,
+      "compressedBytes": 170097,
+      "counts": {
+        "users": 7,
+        "students": 582,
+        "teachers": 85,
+        "invoices": 659,
+        "examResults": 4862,
+        "timetable": 480,
+        "payrollEntries": 226
+      }
+    },
+    {
+      "id": "tenant-stjude",
+      "name": "St. Jude International School",
+      "slug": "st-jude-intl",
+      "status": "Active",
+      "file": "tenants/tenant-stjude.json.gz",
+      "sha256": "7844af21e3bed6ae79312b92625f9f00a00ed0baccb92c7dff49d4a2c8eda174",
+      "uncompressedBytes": 2797533,
+      "compressedBytes": 134000,
+      "counts": {
+        "users": 7,
+        "students": 391,
+        "teachers": 62,
+        "invoices": 455,
+        "examResults": 3358,
+        "timetable": 381,
+        "payrollEntries": 164
+      }
+    },
+    {
+      "id": "tenant-st-raphael-ddd9",
+      "name": "St. Raphael Academy",
+      "slug": "st-raphael",
+      "status": "Active",
+      "file": "tenants/tenant-st-raphael-ddd9.json.gz",
+      "sha256": "f814f5b37a125650e7ddfceb80d4d8edae5f70969ec92990aa116dc20034872f",
+      "uncompressedBytes": 10263923,
+      "compressedBytes": 409098,
+      "counts": {
+        "users": 7,
+        "students": 1651,
+        "teachers": 225,
+        "invoices": 1926,
+        "examResults": 13964,
+        "timetable": 1524,
+        "payrollEntries": 586
+      }
+    },
+    {
+      "id": "tenant-horizon-coast",
+      "name": "Mombasa Horizon Academy",
+      "slug": "mombasa-horizon",
+      "status": "Active",
+      "file": "tenants/tenant-horizon-coast.json.gz",
+      "sha256": "77d67635704be1abaa3351492015c106b3f4a841117bba4695b814a14ef279eb",
+      "uncompressedBytes": 10677094,
+      "compressedBytes": 426382,
+      "counts": {
+        "users": 7,
+        "students": 1721,
+        "teachers": 230,
+        "invoices": 2025,
+        "examResults": 14701,
+        "timetable": 1524,
+        "payrollEntries": 596
+      }
+    },
+    {
+      "id": "tenant-lakeside-kisumu",
+      "name": "Kisumu Lakeside Preparatory",
+      "slug": "kisumu-lakeside",
+      "status": "Active",
+      "file": "tenants/tenant-lakeside-kisumu.json.gz",
+      "sha256": "3492475395a977b3112133f86799cc834d76f25258976dd33b57022e01b09e53",
+      "uncompressedBytes": 10463723,
+      "compressedBytes": 415138,
+      "counts": {
+        "users": 7,
+        "students": 1681,
+        "teachers": 228,
+        "invoices": 1950,
+        "examResults": 14250,
+        "timetable": 1524,
+        "payrollEntries": 588
+      }
+    },
+    {
+      "id": "tenant-highland-eldoret",
+      "name": "Eldoret Highland Academy",
+      "slug": "eldoret-highland",
+      "status": "Active",
+      "file": "tenants/tenant-highland-eldoret.json.gz",
+      "sha256": "b20609df4e6282b645df60c8c946913d6ab91c662869432e1372d17087d41a95",
+      "uncompressedBytes": 10261221,
+      "compressedBytes": 405083,
+      "counts": {
+        "users": 7,
+        "students": 1641,
+        "teachers": 224,
+        "invoices": 1913,
+        "examResults": 13872,
+        "timetable": 1524,
+        "payrollEntries": 578
+      }
+    },
+    {
+      "id": "tenant-nyeri-senior",
+      "name": "Nyeri Highlands Senior School",
+      "slug": "nyeri-senior",
+      "status": "Active",
+      "file": "tenants/tenant-nyeri-senior.json.gz",
+      "sha256": "31657ae5b06b863da1067db22aafc51cf425b9c255a29b047ea71238ac36abc3",
+      "uncompressedBytes": 2624853,
+      "compressedBytes": 123130,
+      "counts": {
+        "users": 7,
+        "students": 362,
+        "teachers": 58,
+        "invoices": 418,
+        "examResults": 3026,
+        "timetable": 360,
+        "payrollEntries": 152
+      }
+    },
+    {
+      "id": "tenant-rift-senior",
+      "name": "Nakuru Rift Valley Senior Academy",
+      "slug": "rift-valley-senior",
+      "status": "Active",
+      "file": "tenants/tenant-rift-senior.json.gz",
+      "sha256": "fd17aabed6de5c471c8258a377e07b92a0a7a08dac35facca38fa84a5e53276a",
+      "uncompressedBytes": 7907442,
+      "compressedBytes": 306297,
+      "counts": {
+        "users": 7,
+        "students": 1282,
+        "teachers": 168,
+        "invoices": 1485,
+        "examResults": 10784,
+        "timetable": 720,
+        "payrollEntries": 420
+      }
+    },
+    {
+      "id": "tenant-machakos-hills",
+      "name": "Machakos Hills CBC Academy",
+      "slug": "machakos-hills",
+      "status": "Active",
+      "file": "tenants/tenant-machakos-hills.json.gz",
+      "sha256": "191442290116cf87824269be96b5d9fd1b3e5c8d6e0ef4e69d7b9178cc0defb9",
+      "uncompressedBytes": 2545054,
+      "compressedBytes": 124042,
+      "counts": {
+        "users": 7,
+        "students": 341,
+        "teachers": 54,
+        "invoices": 400,
+        "examResults": 2876,
+        "timetable": 381,
+        "payrollEntries": 144
+      }
+    },
+    {
+      "id": "tenant-thika-plains",
+      "name": "Thika Plains Preparatory",
+      "slug": "thika-plains",
+      "status": "Active",
+      "file": "tenants/tenant-thika-plains.json.gz",
+      "sha256": "93509a7a1cd2fa268b4e6449030f36ff9a286cae31cfee18d869993d6425118a",
+      "uncompressedBytes": 3742063,
+      "compressedBytes": 169787,
+      "counts": {
+        "users": 7,
+        "students": 541,
+        "teachers": 82,
+        "invoices": 625,
+        "examResults": 4509,
+        "timetable": 762,
+        "payrollEntries": 214
+      }
+    },
+    {
+      "id": "tenant-kisii-meadows",
+      "name": "Kisii Emerald CBC School",
+      "slug": "kisii-emerald",
+      "status": "Active",
+      "file": "tenants/tenant-kisii-meadows.json.gz",
+      "sha256": "10b59d24b33d953ae3e87fd1d2931af2e1d5549bd478d7e06067b10fbbbd2a0d",
+      "uncompressedBytes": 7544075,
+      "compressedBytes": 310141,
+      "counts": {
+        "users": 7,
+        "students": 1219,
+        "teachers": 163,
+        "invoices": 1409,
+        "examResults": 10181,
+        "timetable": 1143,
+        "payrollEntries": 386
+      }
+    }
+  ]
+}

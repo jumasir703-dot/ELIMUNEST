@@ -408,6 +408,12 @@ export function buildDefaultAcademicsForTenant(
     'john.kiprotich@straphael.ac.ke',
     'kamau.njoroge@oakridge.ac.ke',
     'priya.nair@stjude.ac.ke',
+    'halima.swaleh@mombasahorizon.ac.ke',
+    'david.katana@mombasahorizon.ac.ke',
+    'millicent.akinyi@kisumulakeside.ac.ke',
+    'victor.omondi@kisumulakeside.ac.ke',
+    'esther.chepkoech@eldorethighland.ac.ke',
+    'caleb.kiprop@eldorethighland.ac.ke',
   ]);
   const orderedTeachers = [
     ...tenant.teachers.filter((t) => priorityEmails.has((t.email || '').toLowerCase())),

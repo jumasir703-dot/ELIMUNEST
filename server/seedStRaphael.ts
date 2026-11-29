@@ -52,6 +52,7 @@ import {
   buildDefaultProgressiveReportsForTenant,
   buildDefaultTeacherLessonAttendanceForTenant,
 } from './seedAcademics.ts';
+import type { DatabaseState } from './seed.ts';
 
 export const ST_RAPHAEL_TENANT_ID = 'tenant-st-raphael-ddd9';
 
@@ -142,6 +143,220 @@ const NON_TEACHING_ROLES: Array<{ role: string; department: string }> = [
   { role: 'Facilities & Plumbing Artisan', department: 'Maintenance & Repairs' },
   { role: 'Front Office Receptionist', department: 'Administration' },
 ];
+
+export const ST_RAPHAEL_TARGET_ACTIVE_STUDENTS = 12000;
+export const ST_RAPHAEL_TARGET_TEACHERS = 615;
+export const ST_RAPHAEL_TARGET_NON_TEACHING = 220;
+export const ST_RAPHAEL_TARGET_LEARNER_CAP = 15000;
+
+const ST_RAPHAEL_FEE_BY_GRADE: Record<
+  string,
+  { tuition: number; lab: number; ict: number; act: number }
+> = {
+  Playgroup: { tuition: 14000, lab: 500, ict: 1000, act: 2500 },
+  PP1: { tuition: 15500, lab: 500, ict: 1200, act: 2800 },
+  PP2: { tuition: 16500, lab: 500, ict: 1200, act: 2800 },
+  'Grade 1': { tuition: 18500, lab: 800, ict: 1500, act: 3200 },
+  'Grade 2': { tuition: 19000, lab: 800, ict: 1500, act: 3200 },
+  'Grade 3': { tuition: 19500, lab: 1000, ict: 1500, act: 3500 },
+  'Grade 4': { tuition: 22000, lab: 1500, ict: 2000, act: 3500 },
+  'Grade 5': { tuition: 22500, lab: 1500, ict: 2000, act: 3500 },
+  'Grade 6': { tuition: 23500, lab: 1800, ict: 2200, act: 3500 },
+  'Grade 7': { tuition: 27000, lab: 2500, ict: 2500, act: 4000 },
+  'Grade 8': { tuition: 28000, lab: 2800, ict: 2500, act: 4200 },
+  'Grade 9': { tuition: 29500, lab: 3000, ict: 3000, act: 4500 },
+};
+
+function buildStRaphaelAddedTeachers(
+  startIdx: number,
+  endIdxInclusive: number,
+  levelSubjects: Record<CbcClusterId, string[]>
+): TeacherProfile[] {
+  const tracks: Array<{
+    department: string;
+    grades: string[];
+    subjects: string[];
+    isClassTeacher?: boolean;
+  }> = [
+    {
+      department: 'Early Years (ECDE)',
+      grades: ['Playgroup', 'PP1', 'PP2'],
+      subjects: [CLASS_TEACHER_SUBJECT_TOKEN, ...levelSubjects.pre_school],
+      isClassTeacher: true,
+    },
+    {
+      department: 'Lower Primary',
+      grades: ['Grade 1', 'Grade 2', 'Grade 3'],
+      subjects: [CLASS_TEACHER_SUBJECT_TOKEN, ...levelSubjects.lower_primary],
+      isClassTeacher: true,
+    },
+    {
+      department: 'Languages (Upper Primary)',
+      grades: ['Grade 4', 'Grade 5', 'Grade 6'],
+      subjects: ['English', 'Kiswahili'],
+    },
+    {
+      department: 'Mathematics (Upper Primary)',
+      grades: ['Grade 4', 'Grade 5', 'Grade 6'],
+      subjects: ['Mathematics'],
+    },
+    {
+      department: 'Sciences & Agriculture (Upper Primary)',
+      grades: ['Grade 4', 'Grade 5', 'Grade 6'],
+      subjects: ['Science & Technology', 'Agriculture & Nutrition'],
+    },
+    {
+      department: 'Humanities & Religious Education (Upper Primary)',
+      grades: ['Grade 4', 'Grade 5', 'Grade 6'],
+      subjects: ['Social Studies', 'Religious Education (CRE / IRE / HRE)'],
+    },
+    {
+      department: 'Languages (Junior School)',
+      grades: ['Grade 7', 'Grade 8', 'Grade 9'],
+      subjects: ['English', 'Kiswahili'],
+    },
+    {
+      department: 'Mathematics & Pre-Tech (Junior School)',
+      grades: ['Grade 7', 'Grade 8', 'Grade 9'],
+      subjects: ['Mathematics', 'Pre-Technical Studies'],
+    },
+    {
+      department: 'Integrated Science & Agriculture (Junior School)',
+      grades: ['Grade 7', 'Grade 8', 'Grade 9'],
+      subjects: ['Integrated Science', 'Agriculture & Nutrition'],
+    },
+    {
+      department: 'Creative Arts & Sports',
+      grades: ['Grade 4', 'Grade 5', 'Grade 6', 'Grade 7', 'Grade 8', 'Grade 9'],
+      subjects: ['Creative Arts', 'Creative Arts & Sports'],
+    },
+  ];
+
+  const added: TeacherProfile[] = [];
+  for (let idx = startIdx; idx <= endIdxInclusive; idx += 1) {
+    const track = tracks[(idx - startIdx) % tracks.length];
+    const first =
+      idx % 2 === 0
+        ? FIRST_NAMES_FEMALE[(idx * 3) % FIRST_NAMES_FEMALE.length]
+        : FIRST_NAMES_MALE[(idx * 5) % FIRST_NAMES_MALE.length];
+    const mid = TEACHER_FIRST_NAMES[(idx * 7) % TEACHER_FIRST_NAMES.length];
+    const sur = SURNAMES[(idx * 11) % SURNAMES.length];
+    const fullName = `${first} ${mid} ${sur}`;
+    const email = `${first}.${sur}.${idx}`.toLowerCase() + '@straphael.ac.ke';
+    const grade = track.grades[(idx * 3) % track.grades.length];
+    const section = STREAMS[idx % STREAMS.length];
+    const assignedSub = track.isClassTeacher
+      ? CLASS_TEACHER_SUBJECT_TOKEN
+      : track.subjects[idx % track.subjects.length];
+    added.push({
+      id: `t-straph-${idx}`,
+      name: fullName,
+      email,
+      phone: `+254 7${String(10 + (idx % 89)).padStart(2, '0')} ${String(100 + (idx % 899)).padStart(3, '0')} ${String(100 + ((idx * 7) % 899)).padStart(3, '0')}`,
+      department: track.department,
+      subjects: [...track.subjects],
+      assignedClasses: [{ grade, section, subject: assignedSub }],
+      maxLessonsPerDay: track.isClassTeacher ? 6 : 7,
+    });
+  }
+  return added;
+}
+
+function buildStRaphaelAddedNonTeachingStaff(
+  startNumber: number,
+  endNumberInclusive: number
+): NonTeachingStaffProfile[] {
+  const added: NonTeachingStaffProfile[] = [];
+  for (let num = startNumber; num <= endNumberInclusive; num += 1) {
+    const item = NON_TEACHING_ROLES[(num - 1) % NON_TEACHING_ROLES.length];
+    const first =
+      num % 2 === 0
+        ? FIRST_NAMES_MALE[(num * 5) % FIRST_NAMES_MALE.length]
+        : FIRST_NAMES_FEMALE[(num * 3) % FIRST_NAMES_FEMALE.length];
+    const mid = SURNAMES[(num * 7 + 3) % SURNAMES.length];
+    const sur = SURNAMES[(num * 4 + 1) % SURNAMES.length];
+    added.push({
+      id: `nts-straph-${num}`,
+      name: `${first} ${mid} ${sur}`,
+      role: item.role,
+      department: item.department,
+      phone: `+254 7${String(12 + (num % 86)).padStart(2, '0')} ${String(100 + (num % 899)).padStart(3, '0')} ${String(100 + ((num * 13) % 899)).padStart(3, '0')}`,
+      email: `staff.${num}@straphael.ac.ke`,
+    });
+  }
+  return added;
+}
+
+function buildStRaphaelAddedStudents(
+  startSeq: number,
+  endSeqInclusive: number,
+  levelSubjects: Record<CbcClusterId, string[]>
+): Student[] {
+  const tenantId = ST_RAPHAEL_TENANT_ID;
+  const baseDobYearByGradeIdx = [
+    2022, 2021, 2020, 2019, 2018, 2017, 2016, 2015, 2014, 2013, 2012, 2011,
+  ];
+  const added: Student[] = [];
+  let stuSeq = startSeq;
+  let classCursor = 0;
+
+  // Fill every one of the 48 (grade x stream) cohorts evenly to 250 total learners:
+  // Original 2,000 cohort used 42 (first 32 classes) and 41 (last 16 classes),
+  // so adding 208 (first 32 classes) + 209 (last 16 classes) adds exactly 10,000 learners!
+  for (let gIdx = 0; gIdx < ST_RAPHAEL_GRADES.length && stuSeq <= endSeqInclusive; gIdx += 1) {
+    const grade = ST_RAPHAEL_GRADES[gIdx];
+    const clusterId: CbcClusterId = getClusterForGrade(grade);
+    const registeredSubjects = [...levelSubjects[clusterId]];
+    const birthYear = baseDobYearByGradeIdx[gIdx];
+
+    for (let sIdx = 0; sIdx < STREAMS.length && stuSeq <= endSeqInclusive; sIdx += 1) {
+      const section = STREAMS[sIdx];
+      const countToAdd = classCursor < 32 ? 208 : 209;
+      classCursor += 1;
+
+      for (let i = 0; i < countToAdd && stuSeq <= endSeqInclusive; i += 1) {
+        const isFemale = stuSeq % 2 === 1;
+        const first = isFemale
+          ? FIRST_NAMES_FEMALE[(stuSeq * 3 + i) % FIRST_NAMES_FEMALE.length]
+          : FIRST_NAMES_MALE[(stuSeq * 5 + i) % FIRST_NAMES_MALE.length];
+        const mid = SURNAMES[(stuSeq + gIdx) % SURNAMES.length];
+        const last = SURNAMES[(stuSeq * 7 + sIdx + (stuSeq % 13)) % SURNAMES.length];
+        const fullName = `${first} ${mid} ${last}`;
+        const codeNum = 260000 + stuSeq;
+        const studentCode = `STR-${codeNum}`;
+        const month = String(((stuSeq + i) % 12) + 1).padStart(2, '0');
+        const day = String(((stuSeq * 3 + i) % 28) + 1).padStart(2, '0');
+        const guardFirst =
+          (stuSeq % 3 === 0 ? FIRST_NAMES_MALE : FIRST_NAMES_FEMALE)[
+            (stuSeq + 2) % FIRST_NAMES_FEMALE.length
+          ];
+        const enrolledYear = gIdx >= 3 ? '2024-09-02' : '2025-09-01';
+
+        added.push({
+          id: `stu-straph-${stuSeq}`,
+          tenantId,
+          studentCode,
+          upi: `KEN-STR${codeNum}`,
+          fullName,
+          grade,
+          section,
+          guardianName: `${guardFirst} ${last}`,
+          guardianEmail: `parent.${studentCode.toLowerCase()}@straphael.ac.ke`,
+          guardianPhone: `+2547${String(10 + (stuSeq % 89)).padStart(2, '0')}${String(
+            100000 + ((stuSeq * 137) % 899999)
+          ).padStart(6, '0')}`,
+          gender: isFemale ? 'Female' : 'Male',
+          dateOfBirth: `${birthYear}-${month}-${day}`,
+          enrolledAt: enrolledYear,
+          status: 'Active',
+          registeredSubjects,
+        });
+        stuSeq += 1;
+      }
+    }
+  }
+  return added;
+}
 
 export interface StRaphaelSeedHelpers {
   periodTimes: Record<number, { startTime: string; endTime: string }>;
@@ -421,8 +636,11 @@ export async function buildStRaphaelSeedData(
     }
   }
 
+  // Additional 550 teaching staff (t-straph-65 .. t-straph-614 -> 615 teachers total)
+  teachers.push(...buildStRaphaelAddedTeachers(65, ST_RAPHAEL_TARGET_TEACHERS - 1, levelSubjects));
+
   // ---------------------------------------------------------------------------
-  // 2. Non-Teaching Staff (20 profiles)
+  // 2. Non-Teaching Staff (20 core + 200 added = 220 profiles; 835 total staff)
   // ---------------------------------------------------------------------------
   const nonTeachingStaff: NonTeachingStaffProfile[] = NON_TEACHING_ROLES.map((item, idx) => {
     const first =
@@ -441,6 +659,7 @@ export async function buildStRaphaelSeedData(
       email: idx === 0 ? 'bursar@straphael.ac.ke' : `staff.${idx + 1}@straphael.ac.ke`,
     };
   });
+  nonTeachingStaff.push(...buildStRaphaelAddedNonTeachingStaff(21, ST_RAPHAEL_TARGET_NON_TEACHING));
 
   // ---------------------------------------------------------------------------
   // 3. Tenant Configuration
@@ -454,9 +673,9 @@ export async function buildStRaphaelSeedData(
     academicYear: '2026–2027',
     currentTerm: 'Term 3',
     currency: 'KES',
-    plan: 'Enterprise',
+    plan: 'Premium',
     status: 'Active',
-    learnerCap: 2500,
+    learnerCap: ST_RAPHAEL_TARGET_LEARNER_CAP,
     subscriptionCycle: 'Annual',
     renewalDate: '2027-09-01',
     location: 'Nakuru, KE',
@@ -776,6 +995,12 @@ export async function buildStRaphaelSeedData(
     }
   }
 
+  // Additional 10,000 active learners (stu-straph-2001 .. stu-straph-12000) -> 12,000 active learners total
+  students.push(
+    ...buildStRaphaelAddedStudents(stuSeq, ST_RAPHAEL_TARGET_ACTIVE_STUDENTS, levelSubjects)
+  );
+  stuSeq = ST_RAPHAEL_TARGET_ACTIVE_STUDENTS + 1;
+
   // 16 Graduated Alumni from 2024–2025 cohort
   for (let a = 1; a <= 16; a += 1) {
     const isFemale = a % 2 === 0;
@@ -900,23 +1125,10 @@ export async function buildStRaphaelSeedData(
   scheduleCohortTeams(juniorTeams, 45);
 
   // ---------------------------------------------------------------------------
-  // 8. Fee Structures (Term 1, Term 2, Term 3) & 3,984+ Invoices
+  // 8. Fee Structures (Term 1, Term 2, Term 3) & Term 2/Term 3 Invoices (13,984 total)
   // ---------------------------------------------------------------------------
   const feeStructures: FeeStructure[] = [];
-  const feeAmountByGrade: Record<string, { tuition: number; lab: number; ict: number; act: number }> = {
-    Playgroup: { tuition: 14000, lab: 500, ict: 1000, act: 2500 },
-    PP1: { tuition: 15500, lab: 500, ict: 1200, act: 2800 },
-    PP2: { tuition: 16500, lab: 500, ict: 1200, act: 2800 },
-    'Grade 1': { tuition: 18500, lab: 800, ict: 1500, act: 3200 },
-    'Grade 2': { tuition: 19000, lab: 800, ict: 1500, act: 3200 },
-    'Grade 3': { tuition: 19500, lab: 1000, ict: 1500, act: 3500 },
-    'Grade 4': { tuition: 22000, lab: 1500, ict: 2000, act: 3500 },
-    'Grade 5': { tuition: 22500, lab: 1500, ict: 2000, act: 3500 },
-    'Grade 6': { tuition: 23500, lab: 1800, ict: 2200, act: 3500 },
-    'Grade 7': { tuition: 27000, lab: 2500, ict: 2500, act: 4000 },
-    'Grade 8': { tuition: 28000, lab: 2800, ict: 2500, act: 4200 },
-    'Grade 9': { tuition: 29500, lab: 3000, ict: 3000, act: 4500 },
-  };
+  const feeAmountByGrade = ST_RAPHAEL_FEE_BY_GRADE;
 
   const termDefs = [
     { name: 'Term 1', termId: 'term-straph-2026-1', dueDate: '2026-02-01', created: '2026-01-05T08:00:00Z' },
@@ -1118,33 +1330,47 @@ export async function buildStRaphaelSeedData(
     },
   ];
 
+  const gradeCache = new Map<string, ReturnType<typeof computeAssessmentGrade>>();
+  const cachedGrade = (score: number, stuGrade: string) => {
+    const key = `${score}::${stuGrade === 'Grade 12' || stuGrade === 'Form 4' ? 'kcse' : 'cbc'}`;
+    let hit = gradeCache.get(key);
+    if (!hit) {
+      hit = computeAssessmentGrade(score, stuGrade);
+      gradeCache.set(key, hit);
+    }
+    return hit;
+  };
+
   const examResults: ExamResult[] = [];
   activeStudents.forEach((stu, idx) => {
     const subs = stu.registeredSubjects || levelSubjects[getClusterForGrade(stu.grade)];
     subs.forEach((subject, sIdx) => {
       const scoreT2 = 52 + ((idx * 7 + sIdx * 11) % 44); // 52..95
-      const gT2 = computeAssessmentGrade(scoreT2, stu.grade);
-      examResults.push({
-        id: `res-straph-t2-${stu.id}-${sIdx}`,
-        tenantId,
-        examCycleId: 'exm-straph-2026-t2-end',
-        studentId: stu.id,
-        studentName: stu.fullName,
-        studentCode: stu.studentCode,
-        grade: stu.grade,
-        section: stu.section,
-        subject,
-        score: scoreT2,
-        maxScore: 100,
-        letterGrade: gT2.letterGrade,
-        gpaPoints: gT2.gpaPoints,
-        resultStatus: 'Scored',
-        remarks: scoreT2 >= 75 ? 'Exceeding Expectations' : 'Meeting Expectations',
-        updatedAt: '2026-08-10T12:00:00Z',
-      });
+      // Keep Term 2 historical detailed exam results on the foundational 2,000 cohort to keep state fast
+      if (idx < 2000) {
+        const gT2 = cachedGrade(scoreT2, stu.grade);
+        examResults.push({
+          id: `res-straph-t2-${stu.id}-${sIdx}`,
+          tenantId,
+          examCycleId: 'exm-straph-2026-t2-end',
+          studentId: stu.id,
+          studentName: stu.fullName,
+          studentCode: stu.studentCode,
+          grade: stu.grade,
+          section: stu.section,
+          subject,
+          score: scoreT2,
+          maxScore: 100,
+          letterGrade: gT2.letterGrade,
+          gpaPoints: gT2.gpaPoints,
+          resultStatus: 'Scored',
+          remarks: scoreT2 >= 75 ? 'Exceeding Expectations' : 'Meeting Expectations',
+          updatedAt: '2026-08-10T12:00:00Z',
+        });
+      }
 
       const scoreT3 = Math.min(99, scoreT2 + ((idx + sIdx) % 5) - 1);
-      const gT3 = computeAssessmentGrade(scoreT3, stu.grade);
+      const gT3 = cachedGrade(scoreT3, stu.grade);
       examResults.push({
         id: `res-straph-t3-${stu.id}-${sIdx}`,
         tenantId,
@@ -1167,12 +1393,13 @@ export async function buildStRaphaelSeedData(
   });
 
   // ---------------------------------------------------------------------------
-  // 10. Attendance (3 school days x 2,000 active = 6,000 records) + Leave-out Chits
+  // 10. Attendance (3 school days for core 2,000 + latest day for all 12,000) + Leave-out Chits
   // ---------------------------------------------------------------------------
   const attendance: AttendanceRecord[] = [];
   const attDates = ['2026-11-12', '2026-11-13', '2026-11-16'];
   attDates.forEach((date, dIdx) => {
-    activeStudents.forEach((stu, sIdx) => {
+    const cohort = dIdx === 2 ? activeStudents : activeStudents.slice(0, 2000);
+    cohort.forEach((stu, sIdx) => {
       const code = (sIdx + dIdx * 17) % 50;
       const status: AttendanceRecord['status'] =
         code === 0 ? 'Absent' : code === 1 ? 'Late' : code === 2 ? 'Excused' : 'Present';
@@ -1272,8 +1499,23 @@ export async function buildStRaphaelSeedData(
       : [];
 
   // ---------------------------------------------------------------------------
-  // 11. Payroll (2 months x 85 staff = 170 entries), Budgets (48), Expenses, Approvals
+  // 11. Payroll (2 months x 835 staff = 1,670 entries), Budgets (48), Expenses, Approvals
   // ---------------------------------------------------------------------------
+  const statCache = new Map<string, ReturnType<StRaphaelSeedHelpers['computeStatutoryDeductions']>>();
+  const cachedStatutory = (grossPay: number, payPeriod: string) => {
+    const key = `${grossPay}::${payPeriod}`;
+    let hit = statCache.get(key);
+    if (!hit) {
+      hit = helpers.computeStatutoryDeductions(
+        grossPay,
+        'KES',
+        helpers.statutorySchedules,
+        payPeriod
+      );
+      statCache.set(key, hit);
+    }
+    return hit;
+  };
   const payrollEntries: PayrollEntry[] = [];
   const payPeriods = ['2026-10', '2026-11'];
   for (const payPeriod of payPeriods) {
@@ -1281,12 +1523,7 @@ export async function buildStRaphaelSeedData(
       const basicSalary = idx === 0 ? 115000 : 54000 + (idx % 12) * 3200;
       const allowances = idx === 0 ? 18000 : 8500;
       const grossPay = basicSalary + allowances;
-      const stat = helpers.computeStatutoryDeductions(
-        grossPay,
-        'KES',
-        helpers.statutorySchedules,
-        payPeriod
-      );
+      const stat = cachedStatutory(grossPay, payPeriod);
       const saccoOrLoan = idx % 3 === 0 ? 4000 : 0;
       const totalDeductions = stat.paye + stat.nssf + stat.shif + stat.housingLevy + saccoOrLoan;
       payrollEntries.push({
@@ -1375,14 +1612,14 @@ export async function buildStRaphaelSeedData(
     { year: '2026–2027', term: 'Term 3', pending: true },
   ];
   const categoryAmounts: Record<(typeof EXPENSE_CATEGORIES)[number], number> = {
-    'Payroll & Allowances': 6200000,
-    'Utilities & Water': 480000,
-    'Catering & Boarding': 2400000,
-    'Teaching & Lab Supplies': 760000,
-    'Maintenance & Repairs': 520000,
-    'Transport & Fuel': 640000,
-    'ICT & Software': 410000,
-    'Administration & Statutory': 590000,
+    'Payroll & Allowances': 48000000,
+    'Utilities & Water': 1250000,
+    'Catering & Boarding': 8500000,
+    'Teaching & Lab Supplies': 2400000,
+    'Maintenance & Repairs': 1500000,
+    'Transport & Fuel': 1850000,
+    'ICT & Software': 1200000,
+    'Administration & Statutory': 1400000,
   };
   let bdgIdx = 1;
   for (const cfg of budgetConfigs) {
@@ -1561,7 +1798,7 @@ export async function buildStRaphaelSeedData(
       tenantId,
       category: 'exam',
       title: 'Term 3 Mid-Term Broadsheets Published',
-      description: 'All 2,000 active learners across Playgroup–Grade 9 have published Term 3 assessment records.',
+      description: 'All 12,000 active learners across Playgroup–Grade 9 have published Term 3 assessment records.',
       targetModule: 'exams',
       read: false,
       createdAt: '2026-10-20T15:00:00Z',
@@ -1637,4 +1874,377 @@ export async function buildStRaphaelSeedData(
       voucher: 202620,
     },
   };
+}
+
+/**
+ * Idempotently scales an already-persisted St. Raphael Academy tenant snapshot
+ * up by +10,000 active students (12,000 total) and +750 staff (+550 teaching = 615,
+ * +200 non-teaching = 220 -> 835 staff total), preserving existing user accounts,
+ * password hashes, custom edits, and manual records.
+ */
+export function upgradeExistingStRaphaelIfNeeded(
+  state: DatabaseState,
+  helpers: Pick<StRaphaelSeedHelpers, 'statutorySchedules' | 'computeStatutoryDeductions'>
+): boolean {
+  const tenant = state.tenants.find((t) => t.id === ST_RAPHAEL_TENANT_ID);
+  if (!tenant) return false;
+  if (
+    state.tenants.some(
+      (t) =>
+        t.id === 'tenant-horizon-coast' ||
+        t.id === 'tenant-nyeri-senior' ||
+        t.id === 'tenant-rift-senior'
+    ) ||
+    state.tenants.length >= 12
+  ) {
+    return false;
+  }
+
+  const tenantStudents = state.students.filter(
+    (s) => s.tenantId === ST_RAPHAEL_TENANT_ID && !s.deleted
+  );
+  const activeCount = tenantStudents.filter(
+    (s) => s.status === 'Active' || s.status === 'On Leave'
+  ).length;
+  const currentTeachersCount = (tenant.teachers || []).length;
+  const currentNonTeachingCount = (tenant.nonTeachingStaff || []).length;
+
+  if (
+    activeCount >= ST_RAPHAEL_TARGET_ACTIVE_STUDENTS &&
+    currentTeachersCount >= ST_RAPHAEL_TARGET_TEACHERS &&
+    currentNonTeachingCount >= ST_RAPHAEL_TARGET_NON_TEACHING
+  ) {
+    return false;
+  }
+
+  let dirty = false;
+  const defaultLevels = buildDefaultLevelSubjectsMap();
+  const levelSubjects: Record<CbcClusterId, string[]> = {
+    pre_school: tenant.levelSubjects?.pre_school || defaultLevels.pre_school,
+    lower_primary: tenant.levelSubjects?.lower_primary || defaultLevels.lower_primary,
+    upper_primary: tenant.levelSubjects?.upper_primary || defaultLevels.upper_primary,
+    junior_school: tenant.levelSubjects?.junior_school || defaultLevels.junior_school,
+    senior_school: tenant.levelSubjects?.senior_school || defaultLevels.senior_school,
+  };
+
+  if ((tenant.learnerCap || 0) < ST_RAPHAEL_TARGET_LEARNER_CAP) {
+    tenant.learnerCap = ST_RAPHAEL_TARGET_LEARNER_CAP;
+    dirty = true;
+  }
+
+  // 1. Add missing Teaching Staff (+550 -> 615 total)
+  const existingTeacherIds = new Set((tenant.teachers || []).map((t) => t.id));
+  const candidateTeachers = buildStRaphaelAddedTeachers(
+    65,
+    ST_RAPHAEL_TARGET_TEACHERS - 1,
+    levelSubjects
+  );
+  for (const tc of candidateTeachers) {
+    if (!existingTeacherIds.has(tc.id)) {
+      tenant.teachers.push(tc);
+      existingTeacherIds.add(tc.id);
+      dirty = true;
+    }
+  }
+
+  // 2. Add missing Non-Teaching Staff (+200 -> 220 total)
+  if (!Array.isArray(tenant.nonTeachingStaff)) {
+    tenant.nonTeachingStaff = [];
+  }
+  const existingNtsIds = new Set(tenant.nonTeachingStaff.map((n) => n.id));
+  const candidateNts = buildStRaphaelAddedNonTeachingStaff(21, ST_RAPHAEL_TARGET_NON_TEACHING);
+  for (const staff of candidateNts) {
+    if (!existingNtsIds.has(staff.id)) {
+      tenant.nonTeachingStaff.push(staff);
+      existingNtsIds.add(staff.id);
+      dirty = true;
+    }
+  }
+
+  // 3. Add missing Active Students (+10,000 -> stu-straph-2001 .. stu-straph-12000)
+  const existingStudentIds = new Set(state.students.map((s) => s.id));
+  const candidateStudents = buildStRaphaelAddedStudents(
+    2001,
+    ST_RAPHAEL_TARGET_ACTIVE_STUDENTS,
+    levelSubjects
+  );
+  const newlyAddedStudents: Student[] = [];
+  for (const stu of candidateStudents) {
+    if (!existingStudentIds.has(stu.id)) {
+      state.students.push(stu);
+      existingStudentIds.add(stu.id);
+      newlyAddedStudents.push(stu);
+      dirty = true;
+    }
+  }
+
+  if (newlyAddedStudents.length > 0) {
+    // Term 3 Invoices for newly added learners
+    const existingInvoiceStudentTerm = new Set(
+      state.invoices
+        .filter((i) => i.tenantId === ST_RAPHAEL_TENANT_ID && i.term === 'Term 3')
+        .map((i) => i.studentId)
+    );
+    let invSeq =
+      (state.invoiceCounters?.[ST_RAPHAEL_TENANT_ID] ||
+        state.invoices.filter((i) => i.tenantId === ST_RAPHAEL_TENANT_ID).length) + 1;
+    let rctSeq =
+      (state.receiptCounters?.[ST_RAPHAEL_TENANT_ID] || 5000) + 1;
+
+    newlyAddedStudents.forEach((stu, idx) => {
+      if (existingInvoiceStudentTerm.has(stu.id)) return;
+      const globalIdx = 2000 + idx;
+      const cfg = ST_RAPHAEL_FEE_BY_GRADE[stu.grade] || ST_RAPHAEL_FEE_BY_GRADE['Grade 4'];
+      const total = cfg.tuition + cfg.lab + cfg.ict + cfg.act;
+      const mod = globalIdx % 10;
+      const paidAmount = mod < 7 ? total : mod < 9 ? Math.round(total * 0.6) : 0;
+      const balance = total - paidAmount;
+      const status: FeeInvoice['status'] =
+        balance === 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Pending';
+      state.invoices.push({
+        id: `inv-straph-${invSeq}`,
+        tenantId: ST_RAPHAEL_TENANT_ID,
+        termId: 'term-straph-2026-3',
+        invoiceNumber: `STR-INV-2026T3-${String(invSeq).padStart(5, '0')}`,
+        studentId: stu.id,
+        studentName: stu.fullName,
+        studentCode: stu.studentCode,
+        grade: stu.grade,
+        term: 'Term 3',
+        dueDate: '2026-09-25',
+        totalAmount: total,
+        paidAmount,
+        balance,
+        status,
+        payments:
+          paidAmount > 0
+            ? [
+                {
+                  id: `pay-straph-t3-${globalIdx + 1}`,
+                  receiptNumber: `STR-RCT-${String(rctSeq++).padStart(5, '0')}`,
+                  amount: paidAmount,
+                  method: globalIdx % 4 === 0 ? 'Bank Transfer' : 'Mobile Money',
+                  reference: `UJM${String(200000 + globalIdx)}T3`,
+                  paidAt: '2026-09-12T09:30:00Z',
+                  recordedBy: 'Peter Kamau',
+                },
+              ]
+            : [],
+        createdAt: '2026-09-01T08:00:00Z',
+      });
+      invSeq += 1;
+    });
+
+    // Term 3 Mid-Term Exam Results for newly added learners (if cycle exists)
+    const hasT3ExamCycle = state.examCycles.some(
+      (c) => c.tenantId === ST_RAPHAEL_TENANT_ID && c.id === 'exm-straph-2026-t3-mid'
+    );
+    if (hasT3ExamCycle) {
+      const existingResIds = new Set(
+        state.examResults
+          .filter((r) => r.tenantId === ST_RAPHAEL_TENANT_ID)
+          .map((r) => r.id)
+      );
+      newlyAddedStudents.forEach((stu, idx) => {
+        const globalIdx = 2000 + idx;
+        const subs = stu.registeredSubjects || levelSubjects[getClusterForGrade(stu.grade)] || [];
+        subs.forEach((subject, sIdx) => {
+          const resId = `res-straph-t3-${stu.id}-${sIdx}`;
+          if (existingResIds.has(resId)) return;
+          const scoreT2 = 52 + ((globalIdx * 7 + sIdx * 11) % 44);
+          const scoreT3 = Math.min(99, scoreT2 + ((globalIdx + sIdx) % 5) - 1);
+          const gT3 = computeAssessmentGrade(scoreT3, stu.grade);
+          state.examResults.push({
+            id: resId,
+            tenantId: ST_RAPHAEL_TENANT_ID,
+            examCycleId: 'exm-straph-2026-t3-mid',
+            studentId: stu.id,
+            studentName: stu.fullName,
+            studentCode: stu.studentCode,
+            grade: stu.grade,
+            section: stu.section,
+            subject,
+            score: scoreT3,
+            maxScore: 100,
+            letterGrade: gT3.letterGrade,
+            gpaPoints: gT3.gpaPoints,
+            resultStatus: 'Scored',
+            remarks: scoreT3 >= 75 ? 'Strong Term 3 CBC mastery' : 'Steady term progress',
+            updatedAt: '2026-10-20T14:00:00Z',
+          });
+        });
+      });
+    }
+
+    // Latest Attendance Day (2026-11-16) for newly added learners
+    const existingAttIds = new Set(
+      state.attendance
+        .filter((a) => a.tenantId === ST_RAPHAEL_TENANT_ID && a.date === '2026-11-16')
+        .map((a) => a.id)
+    );
+    newlyAddedStudents.forEach((stu, idx) => {
+      const globalIdx = 2000 + idx;
+      const attId = `att-straph-2026-11-16-${stu.id}`;
+      if (existingAttIds.has(attId)) return;
+      const code = (globalIdx + 2 * 17) % 50;
+      const status: AttendanceRecord['status'] =
+        code === 0 ? 'Absent' : code === 1 ? 'Late' : code === 2 ? 'Excused' : 'Present';
+      state.attendance.push({
+        id: attId,
+        tenantId: ST_RAPHAEL_TENANT_ID,
+        termId: 'term-straph-2026-3',
+        date: '2026-11-16',
+        grade: stu.grade,
+        section: stu.section,
+        studentId: stu.id,
+        studentName: stu.fullName,
+        studentCode: stu.studentCode,
+        status,
+        remarks:
+          status === 'Absent'
+            ? 'Parent notified morning office'
+            : status === 'Late'
+            ? 'Arrived 10 mins past assembly'
+            : status === 'Excused'
+            ? 'Approved medical / co-curricular leave'
+            : '',
+        recordedBy: 'Class Teacher',
+        updatedAt: '2026-11-16T08:30:00Z',
+      });
+    });
+
+    if (state.studentCounters) {
+      state.studentCounters[ST_RAPHAEL_TENANT_ID] = Math.max(
+        state.studentCounters[ST_RAPHAEL_TENANT_ID] || 0,
+        260000 + ST_RAPHAEL_TARGET_ACTIVE_STUDENTS + 10
+      );
+    }
+    if (state.invoiceCounters) {
+      state.invoiceCounters[ST_RAPHAEL_TENANT_ID] = Math.max(
+        state.invoiceCounters[ST_RAPHAEL_TENANT_ID] || 0,
+        invSeq + 10
+      );
+    }
+    if (state.receiptCounters) {
+      state.receiptCounters[ST_RAPHAEL_TENANT_ID] = Math.max(
+        state.receiptCounters[ST_RAPHAEL_TENANT_ID] || 0,
+        rctSeq + 10
+      );
+    }
+  }
+
+  // 4. Payroll entries for newly added teaching & non-teaching staff
+  const existingPayrollKeys = new Set(
+    state.payrollEntries
+      .filter((p) => p.tenantId === ST_RAPHAEL_TENANT_ID)
+      .map((p) => `${p.payPeriod}::${p.staffId || p.id}`)
+  );
+  const payPeriods = ['2026-10', '2026-11'];
+  for (const payPeriod of payPeriods) {
+    tenant.teachers.forEach((tc, idx) => {
+      if (existingPayrollKeys.has(`${payPeriod}::${tc.id}`)) return;
+      const basicSalary = idx === 0 ? 115000 : 54000 + (idx % 12) * 3200;
+      const allowances = idx === 0 ? 18000 : 8500;
+      const grossPay = basicSalary + allowances;
+      const stat = helpers.computeStatutoryDeductions(
+        grossPay,
+        'KES',
+        helpers.statutorySchedules,
+        payPeriod
+      );
+      const saccoOrLoan = idx % 3 === 0 ? 4000 : 0;
+      const totalDeductions = stat.paye + stat.nssf + stat.shif + stat.housingLevy + saccoOrLoan;
+      state.payrollEntries.push({
+        id: `payr-straph-${payPeriod}-t-${idx + 1}`,
+        tenantId: ST_RAPHAEL_TENANT_ID,
+        payPeriod,
+        staffId: tc.id,
+        staffName: tc.name,
+        staffCategory: 'Teaching',
+        designation: idx === 0 ? 'Head of Institution' : `${tc.department} Teacher`,
+        basicSalary,
+        allowances,
+        grossPay,
+        paye: stat.paye,
+        nssf: stat.nssf,
+        shif: stat.shif,
+        housingLevy: stat.housingLevy,
+        saccoOrLoan,
+        totalDeductions,
+        netPay: Math.max(0, grossPay - totalDeductions),
+        employerNssf: stat.employerNssf,
+        employerHousingLevy: stat.employerHousingLevy,
+        employerNita: stat.employerNita,
+        totalEmployerCost: grossPay + stat.employerNssf + stat.employerHousingLevy + stat.employerNita,
+        statutoryScheduleId: stat.scheduleId,
+        status: 'Approved',
+        createdByUserId: 'usr-straph-bursar',
+        approvedBy: 'Juma J',
+        approvedAt: `${payPeriod}-25T10:00:00Z`,
+        updatedAt: `${payPeriod}-25T10:00:00Z`,
+      });
+      existingPayrollKeys.add(`${payPeriod}::${tc.id}`);
+      dirty = true;
+    });
+
+    (tenant.nonTeachingStaff || []).forEach((staff, idx) => {
+      if (existingPayrollKeys.has(`${payPeriod}::${staff.id}`)) return;
+      const basicSalary = idx === 0 ? 68000 : 28000 + (idx % 8) * 2500;
+      const allowances = 4500;
+      const grossPay = basicSalary + allowances;
+      const stat = helpers.computeStatutoryDeductions(
+        grossPay,
+        'KES',
+        helpers.statutorySchedules,
+        payPeriod
+      );
+      const saccoOrLoan = idx % 4 === 0 ? 2500 : 0;
+      const totalDeductions = stat.paye + stat.nssf + stat.shif + stat.housingLevy + saccoOrLoan;
+      state.payrollEntries.push({
+        id: `payr-straph-${payPeriod}-n-${idx + 1}`,
+        tenantId: ST_RAPHAEL_TENANT_ID,
+        payPeriod,
+        staffId: staff.id,
+        staffName: staff.name,
+        staffCategory: 'Non-Teaching',
+        designation: staff.role,
+        basicSalary,
+        allowances,
+        grossPay,
+        paye: stat.paye,
+        nssf: stat.nssf,
+        shif: stat.shif,
+        housingLevy: stat.housingLevy,
+        saccoOrLoan,
+        totalDeductions,
+        netPay: Math.max(0, grossPay - totalDeductions),
+        employerNssf: stat.employerNssf,
+        employerHousingLevy: stat.employerHousingLevy,
+        employerNita: stat.employerNita,
+        totalEmployerCost: grossPay + stat.employerNssf + stat.employerHousingLevy + stat.employerNita,
+        statutoryScheduleId: stat.scheduleId,
+        status: payPeriod === '2026-10' ? 'Approved' : 'Draft',
+        createdByUserId: 'usr-straph-bursar',
+        approvedBy: 'Juma J',
+        approvedAt: `${payPeriod}-25T10:00:00Z`,
+        updatedAt: `${payPeriod}-25T10:00:00Z`,
+      });
+      existingPayrollKeys.add(`${payPeriod}::${staff.id}`);
+      dirty = true;
+    });
+  }
+
+  // Scale legacy Payroll & Allowances budget ceiling so 835-staff payroll stays balanced
+  state.budgets.forEach((b) => {
+    if (
+      b.tenantId === ST_RAPHAEL_TENANT_ID &&
+      b.category === 'Payroll & Allowances' &&
+      b.allocatedAmount === 6200000
+    ) {
+      b.allocatedAmount = 48000000;
+      dirty = true;
+    }
+  });
+
+  return dirty;
 }

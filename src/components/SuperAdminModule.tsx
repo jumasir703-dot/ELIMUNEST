@@ -28,16 +28,20 @@ import {
   processLogoUploadFile,
 } from '../lib/theme';
 import {
+  computeAccessExpiryIso,
   DEFAULT_TENANT_BRANDING,
+  formatRemainingAccessPeriod,
   KENYAN_CBC_GRADES,
   KENYAN_CBC_SUBJECTS,
   TENANT_THEME_PRESETS,
+  type AccessPeriodUnit,
   type AdminAuditAction,
   type AdminAuditEntry,
   type CurrencyCode,
   type SuperAdminTenantSummary,
   type Tenant,
   type TenantBranding,
+  type TenantPlan,
   type TenantStatus,
   type TenantWorkspaceData,
   type UserRole,
@@ -74,6 +78,10 @@ const AUDIT_ACTION_BADGES: Record<AdminAuditAction, string> = {
     'border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300',
   KILL_SWITCH_RESTORE:
     'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300',
+  SUBSCRIPTION_PAYMENT_RESTORE:
+    'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300',
+  UPDATE_TENANT_DETAILS:
+    'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-300',
   IMPERSONATE_START:
     'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300',
   IMPERSONATE_END:
@@ -84,6 +92,20 @@ const AUDIT_ACTION_BADGES: Record<AdminAuditAction, string> = {
     'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300',
   MANAGE_TENANT_ACCOUNT:
     'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-300',
+  CREATE_SCHOOL_GROUP:
+    'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300',
+  UPDATE_SCHOOL_GROUP:
+    'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-300',
+  UPDATE_GROUP_SCHOOLS:
+    'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-300',
+  INVITE_GROUP_DIRECTOR:
+    'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300',
+  ASSIGN_GROUP_DIRECTOR:
+    'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-300',
+  UPDATE_GROUP_DIRECTOR_ACCESS:
+    'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300',
+  UPDATE_GROUP_BILLING:
+    'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-300',
 };
 
 const STATUS_BADGE_STYLES: Record<TenantStatus, string> = {
@@ -114,7 +136,7 @@ export function SuperAdminModule({
   const [loadingAuditLogs, setLoadingAuditLogs] = useState(false);
   const [previewFullScreen, setPreviewFullScreen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [planFilter, setPlanFilter] = useState<'All' | 'Enterprise' | 'Growth'>('All');
+  const [planFilter, setPlanFilter] = useState<'All' | TenantPlan>('All');
   const [statusFilter, setStatusFilter] = useState<'All' | TenantStatus>('All');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
@@ -170,7 +192,7 @@ export function SuperAdminModule({
     academicYear: '2026–2027',
     currentTerm: 'Term 1',
     currency: 'KES' as CurrencyCode,
-    plan: 'Enterprise' as 'Enterprise' | 'Growth',
+    plan: 'Standard' as TenantPlan,
     status: 'Active' as TenantStatus,
     location: '',
     contactEmail: '',
@@ -186,6 +208,11 @@ export function SuperAdminModule({
     sidebarColor: '',
     logoDataUrl: '',
     tagline: '',
+    accessMode: 'duration' as 'duration' | 'datetime',
+    accessDurationValue: 30,
+    accessDurationUnit: 'days' as AccessPeriodUnit,
+    accessExpiresAtLocal: '',
+    autoFreezeOnExpiry: true,
   });
   const [provisioning, setProvisioning] = useState(false);
   const [switchAfterCreate, setSwitchAfterCreate] = useState(false);
@@ -451,6 +478,16 @@ export function SuperAdminModule({
     }
     setProvisioning(true);
     try {
+      let resolvedExpiresIso: string | undefined;
+      if (provisionForm.accessMode === 'datetime' && provisionForm.accessExpiresAtLocal.trim()) {
+        const parsed = new Date(provisionForm.accessExpiresAtLocal.trim());
+        if (Number.isNaN(parsed.getTime())) {
+          onNotify('Enter a valid access expiry date and time.', 'error');
+          setProvisioning(false);
+          return;
+        }
+        resolvedExpiresIso = parsed.toISOString();
+      }
       const { tenant: created } = await saasApi.createTenant({
         name: provisionForm.name.trim(),
         curriculum: provisionForm.curriculum.trim(),
@@ -463,6 +500,13 @@ export function SuperAdminModule({
         contactEmail: provisionForm.contactEmail.trim() || undefined,
         contactPhone: provisionForm.contactPhone.trim() || undefined,
         postalAddress: provisionForm.postalAddress.trim() || undefined,
+        ...(provisionForm.accessMode === 'datetime' && resolvedExpiresIso
+          ? { accessExpiresAt: resolvedExpiresIso }
+          : {
+              accessDurationValue: Math.max(1, Number(provisionForm.accessDurationValue) || 30),
+              accessDurationUnit: provisionForm.accessDurationUnit,
+            }),
+        autoFreezeOnExpiry: provisionForm.autoFreezeOnExpiry,
         branding: {
           primaryColor: normalizeHex(provisionForm.primaryColor, '#2563EB'),
           accentColor: normalizeHex(provisionForm.accentColor, '#0284C7'),
@@ -490,7 +534,7 @@ export function SuperAdminModule({
 
       await Promise.all([loadDirectory(), onRefresh()]);
       setEditingTenantId(created.id);
-      onNotify(`New tenant "${created.name}" provisioned with custom branding.`);
+      onNotify(`New tenant "${created.name}" provisioned with timed access kill switch.`);
       setProvisionForm((prev) => ({
         ...prev,
         name: '',
@@ -680,13 +724,14 @@ export function SuperAdminModule({
                 aria-label="Filter tenants by plan"
                 value={planFilter}
                 onChange={(e) =>
-                  setPlanFilter(e.target.value as 'All' | 'Enterprise' | 'Growth')
+                  setPlanFilter(e.target.value as 'All' | TenantPlan)
                 }
                 className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               >
                 <option value="All">All Plans</option>
-                <option value="Enterprise">Enterprise</option>
-                <option value="Growth">Growth</option>
+                <option value="Basic">Basic (KES 45,000/yr)</option>
+                <option value="Standard">Standard (KES 60,000/yr)</option>
+                <option value="Premium">Premium (KES 75,000/yr)</option>
               </select>
 
               <select
@@ -835,6 +880,24 @@ export function SuperAdminModule({
                                 <option value="Suspended">Suspended</option>
                               </select>
                             </div>
+                            {(() => {
+                              const rem = formatRemainingAccessPeriod(
+                                tenant.accessExpiresAt,
+                                tenant.renewalDate
+                              );
+                              return (
+                                <div
+                                  className={`mt-1 font-mono text-[11px] tabular-nums ${
+                                    rem.expired || status === 'Suspended'
+                                      ? 'text-red-600 dark:text-red-400'
+                                      : 'text-slate-500 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {rem.label}
+                                  {tenant.autoFreezeOnExpiry === false ? ' · Auto-Freeze OFF' : ''}
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           <td className="px-4 py-3">
@@ -1313,13 +1376,14 @@ export function SuperAdminModule({
                         onChange={(e) =>
                           setEditProfile((prev) => ({
                             ...prev,
-                            plan: e.target.value as 'Enterprise' | 'Growth',
+                            plan: e.target.value as TenantPlan,
                           }))
                         }
                         className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                       >
-                        <option value="Enterprise">Enterprise</option>
-                        <option value="Growth">Growth</option>
+                        <option value="Basic">Basic (KES 45,000/yr · &lt;450 learners)</option>
+                        <option value="Standard">Standard (KES 60,000/yr · 451–700 learners)</option>
+                        <option value="Premium">Premium (KES 75,000/yr · 701+ learners)</option>
                       </select>
                     </div>
                     <div>
@@ -1744,13 +1808,14 @@ export function SuperAdminModule({
                   onChange={(e) =>
                     setProvisionForm((prev) => ({
                       ...prev,
-                      plan: e.target.value as 'Enterprise' | 'Growth',
+                      plan: e.target.value as TenantPlan,
                     }))
                   }
                   className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                 >
-                  <option value="Enterprise">Enterprise</option>
-                  <option value="Growth">Growth</option>
+                  <option value="Basic">Basic (KES 45,000/yr · &lt;450 learners)</option>
+                  <option value="Standard">Standard (KES 60,000/yr · 451–700 learners)</option>
+                  <option value="Premium">Premium (KES 75,000/yr · 701+ learners)</option>
                 </select>
               </div>
 
@@ -1935,6 +2000,170 @@ export function SuperAdminModule({
                   }
                   className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                 />
+              </div>
+
+              {/* Timed Service Access Period & Automatic Kill Switch */}
+              <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 sm:col-span-2 dark:border-slate-700 dark:bg-slate-800/50">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Service Access Period &amp; Auto Kill Switch
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Set how long this tenant can use modules before automatic suspension until payment.
+                    </p>
+                  </div>
+                  <div className="flex rounded-lg border border-slate-200 bg-white p-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setProvisionForm((prev) => ({ ...prev, accessMode: 'duration' }))
+                      }
+                      className={`rounded-md px-2.5 py-1 font-medium ${
+                        provisionForm.accessMode === 'duration'
+                          ? 'bg-slate-900 text-white dark:bg-blue-600'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Duration
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setProvisionForm((prev) => ({ ...prev, accessMode: 'datetime' }))
+                      }
+                      className={`rounded-md px-2.5 py-1 font-medium ${
+                        provisionForm.accessMode === 'datetime'
+                          ? 'bg-slate-900 text-white dark:bg-blue-600'
+                          : 'text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Exact Date/Time
+                    </button>
+                  </div>
+                </div>
+
+                {provisionForm.accessMode === 'duration' ? (
+                  <>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(
+                        [
+                          { label: '15 Min Demo', val: 15, unit: 'minutes' },
+                          { label: '14 Days Trial', val: 14, unit: 'days' },
+                          { label: '30 Days', val: 30, unit: 'days' },
+                          { label: '90 Days (Term)', val: 90, unit: 'days' },
+                          { label: '1 Year', val: 1, unit: 'years' },
+                        ] as Array<{ label: string; val: number; unit: AccessPeriodUnit }>
+                      ).map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() =>
+                            setProvisionForm((prev) => ({
+                              ...prev,
+                              accessDurationValue: preset.val,
+                              accessDurationUnit: preset.unit,
+                            }))
+                          }
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+                            provisionForm.accessDurationValue === preset.val &&
+                            provisionForm.accessDurationUnit === preset.unit
+                              ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-400 dark:bg-blue-950/50 dark:text-blue-300'
+                              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Duration Length
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          required
+                          value={provisionForm.accessDurationValue}
+                          onChange={(e) =>
+                            setProvisionForm((prev) => ({
+                              ...prev,
+                              accessDurationValue: Number(e.target.value),
+                            }))
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Period Unit
+                        </label>
+                        <select
+                          value={provisionForm.accessDurationUnit}
+                          onChange={(e) =>
+                            setProvisionForm((prev) => ({
+                              ...prev,
+                              accessDurationUnit: e.target.value as AccessPeriodUnit,
+                            }))
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        >
+                          <option value="minutes">Minutes</option>
+                          <option value="hours">Hours</option>
+                          <option value="days">Days</option>
+                          <option value="months">Months</option>
+                          <option value="years">Years</option>
+                        </select>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Exact Expiry Date &amp; Time
+                    </label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={provisionForm.accessExpiresAtLocal}
+                      onChange={(e) =>
+                        setProvisionForm((prev) => ({
+                          ...prev,
+                          accessExpiresAtLocal: e.target.value,
+                        }))
+                      }
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={provisionForm.autoFreezeOnExpiry}
+                    onChange={(e) =>
+                      setProvisionForm((prev) => ({
+                        ...prev,
+                        autoFreezeOnExpiry: e.target.checked,
+                      }))
+                    }
+                    className="h-3.5 w-3.5 rounded accent-blue-600"
+                  />
+                  Automatically engage kill switch &amp; freeze all modules when period lapses until paid
+                </label>
+
+                <div className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                  Access expires:{' '}
+                  {provisionForm.accessMode === 'datetime' && provisionForm.accessExpiresAtLocal
+                    ? new Date(provisionForm.accessExpiresAtLocal).toLocaleString()
+                    : new Date(
+                        computeAccessExpiryIso(
+                          provisionForm.accessDurationValue,
+                          provisionForm.accessDurationUnit
+                        )
+                      ).toLocaleString()}
+                </div>
               </div>
             </div>
           </div>

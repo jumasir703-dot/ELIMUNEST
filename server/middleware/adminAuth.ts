@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { NextFunction, Request, Response } from 'express';
 import {
@@ -54,6 +54,12 @@ function getSessionSecret(): string {
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16).toString('hex');
   const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+  return `scrypt:${salt}:${derived.toString('hex')}`;
+}
+
+export function hashPasswordSync(password: string): string {
+  const salt = randomBytes(16).toString('hex');
+  const derived = scryptSync(password, salt, 64);
   return `scrypt:${salt}:${derived.toString('hex')}`;
 }
 
@@ -119,6 +125,7 @@ const DEVELOPER_ROLE_PERMISSIONS: Record<UserRole, ReadonlySet<DeveloperPermissi
     'dev:impersonate',
     'dev:telemetry',
   ]),
+  'Group Director': new Set<DeveloperPermission>(),
   'Super Admin': new Set<DeveloperPermission>(),
   Admin: new Set<DeveloperPermission>(),
   Registrar: new Set<DeveloperPermission>(),
@@ -172,6 +179,10 @@ export function isPrivilegedAdminRole(
 
 export function isDeveloperRole(role: unknown): role is 'Developer' {
   return typeof role === 'string' && DEVELOPER_ROLES.has(role as UserRole);
+}
+
+export function isGroupDirectorRole(role: unknown): role is 'Group Director' {
+  return role === 'Group Director';
 }
 
 export function hasDeveloperPermission(
@@ -254,10 +265,21 @@ export function verifyUserSessionToken(token: string): UserTokenClaims | null {
   }
 }
 
+export type ResolvedTenantStatusInfo =
+  | TenantStatus
+  | {
+      status: TenantStatus;
+      reason?: string;
+      accessExpiresAt?: string;
+      tenantName?: string;
+    };
+
+export type TenantStatusResolver = (tenantId: string) => ResolvedTenantStatusInfo | null;
+
 export function resolveLiveSessionFromToken(
   token: string,
   resolveLiveUser: (userId: string) => TenantUser | null,
-  resolveTenantStatus?: (tenantId: string) => TenantStatus | null
+  resolveTenantStatus?: TenantStatusResolver
 ): {
   ok: true;
   claims: UserTokenClaims;
@@ -266,6 +288,10 @@ export function resolveLiveSessionFromToken(
   ok: false;
   status: 401 | 403;
   error: string;
+  code?: string;
+  suspensionReason?: string;
+  accessExpiresAt?: string;
+  tenantName?: string;
 } {
   const claims = verifyUserSessionToken(token);
   if (!claims) {
@@ -289,16 +315,34 @@ export function resolveLiveSessionFromToken(
 
   if (
     liveUser.tenantId !== 'platform' &&
+    liveUser.tenantId !== 'group' &&
     !claims.impersonatedBy &&
-    resolveTenantStatus &&
-    resolveTenantStatus(liveUser.tenantId) === 'Suspended'
+    resolveTenantStatus
   ) {
-    return {
-      ok: false,
-      status: 403,
-      error:
-        'Tenant Suspended (Kill Switch Active): This school workspace has been suspended by platform engineering.',
-    };
+    const resolvedStatusRaw = resolveTenantStatus(liveUser.tenantId);
+    const statusValue =
+      typeof resolvedStatusRaw === 'string'
+        ? resolvedStatusRaw
+        : resolvedStatusRaw?.status ?? null;
+    if (statusValue === 'Suspended') {
+      const reason =
+        typeof resolvedStatusRaw === 'object' && resolvedStatusRaw?.reason
+          ? resolvedStatusRaw.reason
+          : 'This school workspace has been suspended by platform engineering.';
+      const accessExpiresAt =
+        typeof resolvedStatusRaw === 'object' ? resolvedStatusRaw?.accessExpiresAt : undefined;
+      const tenantName =
+        typeof resolvedStatusRaw === 'object' ? resolvedStatusRaw?.tenantName : undefined;
+      return {
+        ok: false,
+        status: 403,
+        code: 'TENANT_SUSPENDED',
+        suspensionReason: reason,
+        accessExpiresAt,
+        tenantName,
+        error: `Tenant Suspended (Kill Switch Active): ${reason}`,
+      };
+    }
   }
 
   return { ok: true, claims, liveUser };
@@ -307,7 +351,7 @@ export function resolveLiveSessionFromToken(
 export function verifyAdminSessionToken(
   token: string,
   resolveLiveUser: (userId: string) => TenantUser | null,
-  resolveTenantStatus?: (tenantId: string) => TenantStatus | null
+  resolveTenantStatus?: TenantStatusResolver
 ): AdminActor | null {
   const resolved = resolveLiveSessionFromToken(token, resolveLiveUser, resolveTenantStatus);
   if (!resolved.ok) return null;
@@ -332,7 +376,7 @@ export function extractBearerToken(req: Request): string | null {
 
 export function createUserAuthMiddleware(
   resolveLiveUser: (userId: string) => TenantUser | null,
-  resolveTenantStatus?: (tenantId: string) => TenantStatus | null
+  resolveTenantStatus?: TenantStatusResolver
 ) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     const token = extractBearerToken(req);
@@ -346,7 +390,13 @@ export function createUserAuthMiddleware(
 
     const resolved = resolveLiveSessionFromToken(token, resolveLiveUser, resolveTenantStatus);
     if (!resolved.ok) {
-      res.status(resolved.status).json({ error: resolved.error });
+      res.status(resolved.status).json({
+        error: resolved.error,
+        ...(resolved.code ? { code: resolved.code } : {}),
+        ...(resolved.suspensionReason ? { suspensionReason: resolved.suspensionReason } : {}),
+        ...(resolved.accessExpiresAt ? { accessExpiresAt: resolved.accessExpiresAt } : {}),
+        ...(resolved.tenantName ? { tenantName: resolved.tenantName } : {}),
+      });
       return;
     }
 
@@ -481,10 +531,46 @@ export function requireDeveloperAuth(requiredPermission?: DeveloperPermission) {
   };
 }
 
+export function requireGroupDirectorAuth() {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const authUser = req.authUser;
+    if (!authUser) {
+      res.status(401).json({
+        error: 'Unauthorized: Group Director authentication is required.',
+      });
+      return;
+    }
+
+    if (req.impersonation) {
+      res.status(403).json({
+        error:
+          'Forbidden: Tenant support impersonation sessions cannot access the centralized Group Director analytics plane.',
+      });
+      return;
+    }
+
+    if (!isGroupDirectorRole(authUser.role)) {
+      res.status(403).json({
+        error: `Forbidden: Role "${authUser.role}" is denied access to Group Director analytics.`,
+      });
+      return;
+    }
+
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(403).json({
+        error: 'Forbidden: Group Director portal is strictly read-only.',
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
 export function requireAdminAuth(
   allowedRoles: UserRole[] = ['Super Admin', 'Admin'],
   resolveLiveUser?: (userId: string) => TenantUser | null,
-  resolveTenantStatus?: (tenantId: string) => TenantStatus | null
+  resolveTenantStatus?: TenantStatusResolver
 ) {
   const allowedSet = new Set<UserRole>(allowedRoles);
   return (req: AdminAuthenticatedRequest, res: Response, next: NextFunction) => {
