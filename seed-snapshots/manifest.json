@@ -1,9 +1,9 @@
 {
   "formatVersion": 2,
-  "exportedAt": "2026-12-08T17:31:50.339Z",
+  "exportedAt": "2026-12-08T18:03:14.698Z",
   "platformFile": "platform.json.gz",
-  "platformSha256": "d06fcb6d462930b4288396b5a73d1a901339044836f0541496fbfd9f609dd5d8",
-  "platformCompressedBytes": 1060,
+  "platformSha256": "5d668848911a8c18d5f9aa5977f61da88ad2d9681e5fdcc827fdd857ef26f786",
+  "platformCompressedBytes": 1061,
   "tenantCount": 12,
   "tenants": [
     {
@@ -12,9 +12,9 @@
       "slug": "oakridge-prep",
       "status": "Active",
       "file": "tenants/tenant-oakridge.json.gz",
-      "sha256": "4b1ef0af521e71304715c34b2cbe00deaea34dbc7a683b5bc8c3ca1c9c059a8c",
-      "uncompressedBytes": 4308149,
-      "compressedBytes": 192152,
+      "sha256": "60703a3e89e2285410cb6f2f78181eb6e78904f6a973cd0041423cf61eb4c3b4",
+      "uncompressedBytes": 4309469,
+      "compressedBytes": 192508,
       "counts": {
         "users": 8,
         "students": 622,

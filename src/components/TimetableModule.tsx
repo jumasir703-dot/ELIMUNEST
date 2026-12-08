@@ -143,6 +143,8 @@ export function TimetableModule({
   // Generator Modal State
   const [generateModalOpen, setGenerateModalOpen] = useState(false);
   const [genScope, setGenScope] = useState<'cohort' | 'grade' | 'cluster' | 'school'>('cluster');
+  const [genGrade, setGenGrade] = useState<string>(defaultGrade);
+  const [genSection, setGenSection] = useState<string>(defaultStreams[0] || 'A');
   const [genSelectedGrades, setGenSelectedGrades] = useState<string[]>(() => {
     const initialCluster = KENYAN_CBC_CLUSTERS.find((c) =>
       c.grades.includes(defaultGrade)
@@ -154,6 +156,15 @@ export function TimetableModule({
   const [genLessonsPerCohort, setGenLessonsPerCohort] = useState<number>(0);
   const [genReplaceExisting, setGenReplaceExisting] = useState<boolean>(true);
   const [generating, setGenerating] = useState(false);
+
+  const openGenerateModal = () => {
+    const streamsForCurrent = getStreamsForGrade(tenant, selectedGrade);
+    setGenGrade(selectedGrade);
+    setGenSection(
+      streamsForCurrent.includes(selectedSection) ? selectedSection : streamsForCurrent[0] || 'A'
+    );
+    setGenerateModalOpen(true);
+  };
 
   // Full Subject Customization Modal State (Per CBC Curriculum Level)
   const [coverageLevel, setCoverageLevel] = useState<CbcClusterId>(() =>
@@ -293,9 +304,13 @@ export function TimetableModule({
     if (genScope === 'cluster') {
       return tenant.grades.filter((g) => genSelectedGrades.includes(g));
     }
-    if (genScope === 'grade') return [selectedGrade];
-    return [selectedGrade];
-  }, [genScope, tenant.grades, genSelectedGrades, selectedGrade]);
+    return [genGrade];
+  }, [genScope, tenant.grades, genSelectedGrades, genGrade]);
+
+  const activeGenStreams = useMemo(
+    () => getStreamsForGrade(tenant, genGrade),
+    [tenant, genGrade]
+  );
 
   const genIncludesSingleTeacherGrades = useMemo(
     () => genTargetGrades.some((g) => isSingleTeacherGrade(g)),
@@ -583,8 +598,8 @@ export function TimetableModule({
     try {
       const res = await saasApi.generateTimetable(tenant.id, {
         scope: genScope,
-        grade: selectedGrade,
-        section: selectedSection,
+        grade: genGrade,
+        section: genSection,
         grades: genScope === 'cluster' ? genTargetGrades : undefined,
         replaceExisting: genReplaceExisting,
         lessonsPerCohort: genLessonsPerCohort > 0 ? genLessonsPerCohort : undefined,
@@ -593,7 +608,18 @@ export function TimetableModule({
       await onRefresh();
       setGenerateModalOpen(false);
       setActiveTab('grid');
-      if (
+      if (genScope === 'cohort') {
+        setViewMode('grade');
+        setSelectedGrade(genGrade);
+        setSelectedSection(genSection);
+      } else if (genScope === 'grade') {
+        setViewMode('grade');
+        setSelectedGrade(genGrade);
+        const gradeStreams = getStreamsForGrade(tenant, genGrade);
+        if (!gradeStreams.includes(selectedSection)) {
+          setSelectedSection(gradeStreams[0] || 'A');
+        }
+      } else if (
         genScope === 'cluster' &&
         genTargetGrades.length > 0 &&
         !genTargetGrades.includes(selectedGrade)
@@ -1044,7 +1070,7 @@ export function TimetableModule({
               </button>
 
               <button
-                onClick={() => setGenerateModalOpen(true)}
+                onClick={openGenerateModal}
                 className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-blue-200 bg-blue-50/80 px-3.5 py-2 text-sm font-medium text-blue-700 hover:bg-blue-100 dark:border-blue-800/70 dark:bg-blue-950/50 dark:text-blue-300 dark:hover:bg-blue-900/60"
               >
                 <CalendarCog className="h-4 w-4" />
@@ -1727,7 +1753,7 @@ export function TimetableModule({
                   </p>
                 </div>
                 <button
-                  onClick={() => setGenerateModalOpen(true)}
+                  onClick={openGenerateModal}
                   className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200"
                 >
                   <CalendarCog className="h-3.5 w-3.5" />
@@ -2120,6 +2146,11 @@ export function TimetableModule({
       {solveOpen && (
         <SolveDialog
           workspace={workspace}
+          onSolvedCohort={(grade, section) => {
+            setViewMode('grade');
+            setSelectedGrade(grade);
+            setSelectedSection(section);
+          }}
           onClose={() => setSolveOpen(false)}
           onRefresh={onRefresh}
           onNotify={onNotify}
@@ -2183,16 +2214,71 @@ export function TimetableModule({
                     CBC Cluster(s) & Custom Grade Selection
                   </option>
                   <option value="cohort">
-                    Single Stream ({selectedGrade} · Stream {selectedSection})
+                    Single Stream ({genGrade} · Stream {genSection})
                   </option>
                   <option value="grade">
-                    All Streams in {selectedGrade} ({getStreamsForGrade(tenant, selectedGrade).join(', ')})
+                    All Streams in {genGrade} ({activeGenStreams.join(', ')})
                   </option>
                   <option value="school">
                     Entire School ({tenant.grades.length} Grades across all Streams)
                   </option>
                 </select>
               </div>
+
+              {(genScope === 'cohort' || genScope === 'grade') && (
+                <div className="grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 sm:grid-cols-2 dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className={genScope === 'grade' ? 'sm:col-span-2' : ''}>
+                    <label
+                      htmlFor="quick-gen-grade-select"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      Grade
+                    </label>
+                    <select
+                      id="quick-gen-grade-select"
+                      value={genGrade}
+                      onChange={(e) => {
+                        const nextGrade = e.target.value;
+                        const nextStreams = getStreamsForGrade(tenant, nextGrade);
+                        setGenGrade(nextGrade);
+                        if (!nextStreams.includes(genSection)) {
+                          setGenSection(nextStreams[0] || 'A');
+                        }
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                    >
+                      {tenant.grades.map((g) => (
+                        <option key={g} value={g}>
+                          {g}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {genScope === 'cohort' && (
+                    <div>
+                      <label
+                        htmlFor="quick-gen-stream-select"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        Stream
+                      </label>
+                      <select
+                        id="quick-gen-stream-select"
+                        value={genSection}
+                        onChange={(e) => setGenSection(e.target.value)}
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                      >
+                        {activeGenStreams.map((sec) => (
+                          <option key={sec} value={sec}>
+                            Stream {sec}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {genScope === 'cluster' && (
                 <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">

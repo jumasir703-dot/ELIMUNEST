@@ -79,4 +79,50 @@ describe('Timetable HTTP routes: day-schedule and subject-constraints', () => {
     expect(res.body.subjectConstraints).toHaveLength(1);
     expect(res.body.subjectConstraints[0].subject).toBe('Mathematics');
   });
+
+  it('solves timetable for only a single selected stream via POST /api/timetable/solve cohorts filter', async () => {
+    const buildRes = await request(app)
+      .post('/api/timetable/lessons/build')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('x-tenant-id', tenantId)
+      .send({ grades: ['Grade 7'], replace: true });
+    expect(buildRes.status).toBe(200);
+
+    const beforeWs = await request(app)
+      .get(`/api/workspace?tenantId=${encodeURIComponent(tenantId)}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    const g7bLessons = (beforeWs.body.tenant.timetableLessons || []).filter(
+      (l: { grade: string; section: string }) => l.grade === 'Grade 7' && l.section === 'B'
+    );
+    const g7bBeforeSlots = (beforeWs.body.timetable || [])
+      .filter((s: { grade: string; section: string }) => s.grade === 'Grade 7' && s.section === 'B')
+      .map((s: { id: string }) => s.id)
+      .sort();
+
+    // Ensure Grade 7 Stream B exists in lessons so our test proves it wasn't touched when solving only Stream A
+    expect(g7bLessons.length).toBeGreaterThan(0);
+
+    const solveRes = await request(app)
+      .post('/api/timetable/solve')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('x-tenant-id', tenantId)
+      .send({ cohorts: [{ grade: 'Grade 7', section: 'A' }], assignRooms: false, seed: 42 });
+
+    expect(solveRes.status).toBe(200);
+    expect(solveRes.body.placedPeriods).toBeGreaterThan(0);
+
+    const afterWs = await request(app)
+      .get(`/api/workspace?tenantId=${encodeURIComponent(tenantId)}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+    const g7aAfterSlots = (afterWs.body.timetable || []).filter(
+      (s: { grade: string; section: string }) => s.grade === 'Grade 7' && s.section === 'A'
+    );
+    const g7bAfterSlots = (afterWs.body.timetable || [])
+      .filter((s: { grade: string; section: string }) => s.grade === 'Grade 7' && s.section === 'B')
+      .map((s: { id: string }) => s.id)
+      .sort();
+
+    expect(g7aAfterSlots).toHaveLength(solveRes.body.placedPeriods);
+    expect(g7bAfterSlots).toEqual(g7bBeforeSlots);
+  });
 });

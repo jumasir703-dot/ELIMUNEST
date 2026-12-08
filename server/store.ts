@@ -7040,10 +7040,16 @@ export class TenantStore {
     return { updated };
   }
 
-  /** Solve all lesson cards (optionally only some grades), keeping locked lessons and enforcing subject + teacher constraints. */
+  /** Solve all lesson cards (optionally only some grades or specific streams), keeping locked lessons and enforcing subject + teacher constraints. */
   solveTimetableFromLessons(
     tenantId: string,
-    input: { grades?: string[]; assignRooms?: boolean; seed?: number }
+    input: {
+      grades?: string[];
+      sections?: string[];
+      cohorts?: Array<{ grade: string; section: string }>;
+      assignRooms?: boolean;
+      seed?: number;
+    }
   ): TimetableSolveResult {
     const tenant = this.requireTenant(tenantId);
     const allLessons = tenant.timetableLessons || [];
@@ -7052,9 +7058,20 @@ export class TenantStore {
     }
     const teacherIds = new Set(tenant.teachers.map((t) => t.id));
     const gradeFilter = input.grades && input.grades.length > 0 ? new Set(input.grades) : null;
-    const target = allLessons.filter((l) => teacherIds.has(l.teacherId) && (!gradeFilter || gradeFilter.has(l.grade)));
+    const sectionFilter = input.sections && input.sections.length > 0 ? new Set(input.sections) : null;
+    const cohortFilter =
+      input.cohorts && input.cohorts.length > 0
+        ? new Set(input.cohorts.map((c) => `${c.grade}::${c.section}`))
+        : null;
+    const target = allLessons.filter(
+      (l) =>
+        teacherIds.has(l.teacherId) &&
+        (!gradeFilter || gradeFilter.has(l.grade)) &&
+        (!sectionFilter || sectionFilter.has(l.section)) &&
+        (!cohortFilter || cohortFilter.has(`${l.grade}::${l.section}`))
+    );
     if (target.length === 0) {
-      throw new ConflictError('No lesson cards match the selected grades.', 400);
+      throw new ConflictError('No lesson cards match the selected grade and stream.', 400);
     }
     const cohortKeys = new Set(target.map((l) => `${l.grade}::${l.section}`));
     const inCohort = (s: TimetableSlot) => cohortKeys.has(`${s.grade}::${s.section}`);

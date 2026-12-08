@@ -1192,7 +1192,16 @@ export const saasApi = {
     });
   },
 
-  solveTimetable(tenantId: string, payload: { grades?: string[]; assignRooms?: boolean; seed?: number }) {
+  solveTimetable(
+    tenantId: string,
+    payload: {
+      grades?: string[];
+      sections?: string[];
+      cohorts?: Array<{ grade: string; section: string }>;
+      assignRooms?: boolean;
+      seed?: number;
+    }
+  ) {
     return apiRequest<TimetableSolveResult>('/api/timetable/solve', {
       method: 'POST',
       tenantId,

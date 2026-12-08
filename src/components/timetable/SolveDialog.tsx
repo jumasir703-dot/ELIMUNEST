@@ -1,39 +1,95 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Wand2, X } from 'lucide-react';
 import { saasApi } from '../../lib/api';
-import type { TenantWorkspaceData, TimetableSolveResult } from '../../shared/types';
+import { getStreamsForGrade, type TenantWorkspaceData, type TimetableSolveResult } from '../../shared/types';
 
 interface Props {
   workspace: TenantWorkspaceData;
+  onSolvedCohort?: (grade: string, section: string) => void;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onNotify: (title: string, tone?: 'success' | 'error') => void;
 }
 
-export function SolveDialog({ workspace, onClose, onRefresh, onNotify }: Props) {
+export function SolveDialog({
+  workspace,
+  onSolvedCohort,
+  onClose,
+  onRefresh,
+  onNotify,
+}: Props) {
   const { tenant, timetable } = workspace;
   const lessons = tenant.timetableLessons ?? [];
   const gradesWithLessons = tenant.grades.filter((g) => lessons.some((l) => l.grade === g));
   const [grades, setGrades] = useState<string[]>(gradesWithLessons);
+  const [selectedCohort, setSelectedCohort] = useState<string>('');
   const [assignRooms, setAssignRooms] = useState(tenant.rooms.length > 0);
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<TimetableSolveResult | null>(null);
-  const lockedCount = timetable.filter((s) => s.locked).length;
+
+  const availableCohorts = useMemo(() => {
+    const activeGrades = grades.length > 0 ? grades : gradesWithLessons;
+    const list: Array<{ key: string; grade: string; section: string; lessonCount: number }> = [];
+    for (const g of activeGrades) {
+      const lessonSections = Array.from(
+        new Set(lessons.filter((l) => l.grade === g).map((l) => l.section))
+      );
+      const configuredStreams = getStreamsForGrade(tenant, g);
+      const orderedSections = [
+        ...configuredStreams.filter((s) => lessonSections.includes(s)),
+        ...lessonSections.filter((s) => !configuredStreams.includes(s)).sort(),
+      ];
+      for (const sec of orderedSections) {
+        const count = lessons.filter((l) => l.grade === g && l.section === sec).length;
+        list.push({ key: `${g}::${sec}`, grade: g, section: sec, lessonCount: count });
+      }
+    }
+    return list;
+  }, [grades, gradesWithLessons, lessons, tenant]);
+
+  const activeCohortObj = useMemo(() => {
+    if (!selectedCohort) return null;
+    const found = availableCohorts.find((c) => c.key === selectedCohort);
+    if (!found) return null;
+    return { grade: found.grade, section: found.section };
+  }, [selectedCohort, availableCohorts]);
+
+  const lockedCount = useMemo(() => {
+    if (activeCohortObj) {
+      return timetable.filter(
+        (s) => s.locked && s.grade === activeCohortObj.grade && s.section === activeCohortObj.section
+      ).length;
+    }
+    return timetable.filter((s) => s.locked && grades.includes(s.grade)).length;
+  }, [timetable, activeCohortObj, grades]);
 
   async function run() {
     setRunning(true);
     try {
-      const r = await saasApi.solveTimetable(tenant.id, {
-        grades: grades.length === gradesWithLessons.length ? undefined : grades,
-        assignRooms,
-        seed: Math.floor(Math.random() * 100000) + 1,
-      });
+      const payload = activeCohortObj
+        ? {
+            cohorts: [activeCohortObj],
+            assignRooms,
+            seed: Math.floor(Math.random() * 100000) + 1,
+          }
+        : {
+            grades: grades.length === gradesWithLessons.length ? undefined : grades,
+            assignRooms,
+            seed: Math.floor(Math.random() * 100000) + 1,
+          };
+      const r = await saasApi.solveTimetable(tenant.id, payload);
       setResult(r);
       await onRefresh();
+      if (activeCohortObj && onSolvedCohort) {
+        onSolvedCohort(activeCohortObj.grade, activeCohortObj.section);
+      }
+      const targetLabel = activeCohortObj
+        ? ` for ${activeCohortObj.grade} · Stream ${activeCohortObj.section}`
+        : '';
       onNotify(
         r.unplaced.length
-          ? `Placed ${r.placedPeriods} of ${r.totalPeriods} periods. ${r.unplaced.length} lesson(s) need attention.`
-          : `All ${r.totalPeriods} periods placed with no clashes.`,
+          ? `Placed ${r.placedPeriods} of ${r.totalPeriods} periods${targetLabel}. ${r.unplaced.length} lesson(s) need attention.`
+          : `All ${r.totalPeriods} periods placed${targetLabel} with no clashes.`,
         r.unplaced.length ? 'error' : 'success'
       );
     } catch (err) {
@@ -72,7 +128,14 @@ export function SolveDialog({ workspace, onClose, onRefresh, onNotify }: Props) 
                   return (
                     <button
                       key={g}
-                      onClick={() => setGrades((p) => (on ? p.filter((x) => x !== g) : [...p, g]))}
+                      type="button"
+                      onClick={() => {
+                        const nextGrades = on ? grades.filter((x) => x !== g) : [...grades, g];
+                        setGrades(nextGrades);
+                        if (selectedCohort && !nextGrades.includes(selectedCohort.split('::')[0])) {
+                          setSelectedCohort('');
+                        }
+                      }}
                       aria-pressed={on}
                       className={`rounded-full border px-3 py-1 text-xs font-medium ${
                         on
@@ -86,6 +149,32 @@ export function SolveDialog({ workspace, onClose, onRefresh, onNotify }: Props) 
                 })}
               </div>
             </div>
+
+            <div>
+              <label
+                htmlFor="solve-stream-select"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Stream to generate for
+              </label>
+              <select
+                id="solve-stream-select"
+                value={activeCohortObj ? `${activeCohortObj.grade}::${activeCohortObj.section}` : ''}
+                onChange={(e) => setSelectedCohort(e.target.value)}
+                disabled={availableCohorts.length === 0}
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              >
+                <option value="">
+                  All streams in selected grade(s) ({availableCohorts.length})
+                </option>
+                {availableCohorts.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.grade} · Stream {c.section} ({c.lessonCount} lesson{c.lessonCount === 1 ? '' : 's'})
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <label className="flex items-start gap-2 text-sm text-slate-700 dark:text-slate-300">
               <input type="checkbox" checked={assignRooms} onChange={(e) => setAssignRooms(e.target.checked)} className="mt-1" />
               <span>
@@ -99,7 +188,9 @@ export function SolveDialog({ workspace, onClose, onRefresh, onNotify }: Props) 
               {lockedCount > 0
                 ? `${lockedCount} locked lesson(s) will stay exactly where they are.`
                 : 'No lessons are locked. Lock the lessons you want to keep (padlock on a lesson) before re-solving.'}{' '}
-              Unlocked lessons in the selected grades are replaced.
+              {activeCohortObj
+                ? `Unlocked lessons in ${activeCohortObj.grade} · Stream ${activeCohortObj.section} are replaced; all other streams remain untouched.`
+                : 'Unlocked lessons in the selected grades are replaced.'}
             </p>
 
             {result && (
@@ -156,7 +247,13 @@ export function SolveDialog({ workspace, onClose, onRefresh, onNotify }: Props) 
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
             <Wand2 className="h-4 w-4" />
-            {running ? 'Solving…' : result ? 'Solve again' : 'Solve'}
+            {running
+              ? 'Solving…'
+              : activeCohortObj
+              ? `${result ? 'Solve again' : 'Solve'} (${activeCohortObj.grade} · ${activeCohortObj.section})`
+              : result
+              ? 'Solve again'
+              : 'Solve'}
           </button>
         </div>
       </div>
