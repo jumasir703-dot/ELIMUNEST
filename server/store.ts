@@ -701,8 +701,10 @@ export class TenantStore {
       if (snapshotDir) {
         const loadedSnapshot = readSnapshotsFromDirectory(snapshotDir);
         if (loadedSnapshot && loadedSnapshot.state.tenants.length > 0) {
-          const { state: migrated } = this.migrateAndNormalizeState(loadedSnapshot.state, false);
-          this.writeDiskOnly(migrated);
+          const { state: migrated, dirty } = this.migrateAndNormalizeState(loadedSnapshot.state, false);
+          if (!process.env.VERCEL || dirty) {
+            this.writeDiskOnly(migrated);
+          }
           console.log(
             `[elimuNest] Hydrated ${migrated.tenants.length} tenants (${migrated.students.length} students) from partitioned snapshot (${snapshotDir}).`
           );
@@ -1204,9 +1206,12 @@ export class TenantStore {
           }
 
           // Recompute grades across existing exam results using current CBE (all levels) & 8-4-4 (Grade 12 / Form 4)
+          const studentGradeById = new Map<string, string>();
+          for (const st of parsed.students) {
+            studentGradeById.set(st.id, st.grade);
+          }
           parsed.examResults.forEach((res) => {
-            const stu = parsed.students.find((s) => s.id === res.studentId);
-            const targetGrade = stu?.grade || res.grade;
+            const targetGrade = studentGradeById.get(res.studentId) || res.grade;
             const computed = computeAssessmentGrade(res.score, targetGrade);
             if (res.letterGrade !== computed.letterGrade || res.gpaPoints !== computed.gpaPoints) {
               res.letterGrade = computed.letterGrade;
@@ -1461,36 +1466,62 @@ export class TenantStore {
             }
           });
 
-          // Initialize monotonic counters above existing tenant counts
+          // Initialize monotonic counters above existing tenant counts (single-pass indexed)
+          const stuCountByTenant = new Map<string, number>();
+          for (const s of parsed.students) {
+            stuCountByTenant.set(s.tenantId, (stuCountByTenant.get(s.tenantId) || 0) + 1);
+          }
+          const invCountByTenant = new Map<string, number>();
+          const payCountByTenant = new Map<string, number>();
+          for (const inv of parsed.invoices) {
+            invCountByTenant.set(inv.tenantId, (invCountByTenant.get(inv.tenantId) || 0) + 1);
+            if (inv.payments?.length) {
+              payCountByTenant.set(
+                inv.tenantId,
+                (payCountByTenant.get(inv.tenantId) || 0) + inv.payments.length
+              );
+            }
+          }
+          const admCountByTenant = new Map<string, number>();
+          for (const adm of parsed.admissions) {
+            admCountByTenant.set(adm.tenantId, (admCountByTenant.get(adm.tenantId) || 0) + 1);
+          }
+          const expCountByTenant = new Map<string, number>();
+          for (const exp of parsed.expenses) {
+            expCountByTenant.set(exp.tenantId, (expCountByTenant.get(exp.tenantId) || 0) + 1);
+          }
+          const cnCountByTenant = new Map<string, number>();
+          for (const cn of parsed.creditNotes || []) {
+            cnCountByTenant.set(cn.tenantId, (cnCountByTenant.get(cn.tenantId) || 0) + 1);
+          }
+
           parsed.tenants.forEach((t) => {
-            const stuCount = parsed.students.filter((s) => s.tenantId === t.id).length;
+            const stuCount = stuCountByTenant.get(t.id) || 0;
             if ((parsed.studentCounters![t.id] || 0) < stuCount) {
               parsed.studentCounters![t.id] = stuCount;
               dirty = true;
             }
-            const invCount = parsed.invoices.filter((i) => i.tenantId === t.id).length;
+            const invCount = invCountByTenant.get(t.id) || 0;
             if ((parsed.invoiceCounters![t.id] || 0) < invCount) {
               parsed.invoiceCounters![t.id] = invCount;
               dirty = true;
             }
-            const admCount = parsed.admissions.filter((a) => a.tenantId === t.id).length;
+            const admCount = admCountByTenant.get(t.id) || 0;
             if ((parsed.admissionCounters![t.id] || 0) < admCount) {
               parsed.admissionCounters![t.id] = admCount;
               dirty = true;
             }
-            const expCount = parsed.expenses.filter((e) => e.tenantId === t.id).length;
+            const expCount = expCountByTenant.get(t.id) || 0;
             if ((parsed.voucherCounters![t.id] || 0) < expCount) {
               parsed.voucherCounters![t.id] = expCount;
               dirty = true;
             }
-            const payCount = parsed.invoices
-              .filter((i) => i.tenantId === t.id)
-              .reduce((sum, i) => sum + (i.payments?.length || 0), 0);
+            const payCount = payCountByTenant.get(t.id) || 0;
             if ((parsed.receiptCounters![t.id] || 0) < payCount) {
               parsed.receiptCounters![t.id] = payCount;
               dirty = true;
             }
-            const cnCount = (parsed.creditNotes || []).filter((c) => c.tenantId === t.id).length;
+            const cnCount = cnCountByTenant.get(t.id) || 0;
             if ((parsed.creditNoteCounters![t.id] || 0) < cnCount) {
               parsed.creditNoteCounters![t.id] = cnCount;
               dirty = true;
@@ -1518,8 +1549,22 @@ export class TenantStore {
             dirty = true;
           }
 
+          const yearsByTenant = new Map<string, AcademicYear[]>();
+          for (const yr of parsed.academicYears!) {
+            const list = yearsByTenant.get(yr.tenantId);
+            if (list) list.push(yr);
+            else yearsByTenant.set(yr.tenantId, [yr]);
+          }
+          const termsByTenant = new Map<string, AcademicTerm[]>();
+          for (const term of parsed.academicTerms!) {
+            const list = termsByTenant.get(term.tenantId);
+            if (list) list.push(term);
+            else termsByTenant.set(term.tenantId, [term]);
+          }
+          const currentTermByTenant = new Map<string, AcademicTerm>();
+
           parsed.tenants.forEach((t) => {
-            let tenantYears = parsed.academicYears!.filter((y) => y.tenantId === t.id);
+            let tenantYears = yearsByTenant.get(t.id) || [];
             if (tenantYears.length === 0) {
               const yearId = `ay-${t.id.replace(/[^a-z0-9]/gi, '').slice(0, 8)}-${randomUUID().slice(0, 4)}`;
               const yr: AcademicYear = {
@@ -1534,10 +1579,11 @@ export class TenantStore {
               };
               parsed.academicYears!.push(yr);
               tenantYears = [yr];
+              yearsByTenant.set(t.id, tenantYears);
               dirty = true;
             }
             const currentYear = tenantYears.find((y) => y.isCurrent) || tenantYears[0];
-            let tenantTerms = parsed.academicTerms!.filter((term) => term.tenantId === t.id);
+            let tenantTerms = termsByTenant.get(t.id) || [];
             if (tenantTerms.length === 0) {
               const t1: AcademicTerm = {
                 id: `term-${t.id.replace(/[^a-z0-9]/gi, '').slice(0, 8)}-1`,
@@ -1552,76 +1598,105 @@ export class TenantStore {
               };
               parsed.academicTerms!.push(t1);
               tenantTerms = [t1];
+              termsByTenant.set(t.id, tenantTerms);
               dirty = true;
             }
             const currentTerm = tenantTerms.find((term) => term.isCurrent) || tenantTerms[0];
+            currentTermByTenant.set(t.id, currentTerm);
+          });
 
-            const matchTerm = (termName?: string, dateStr?: string): AcademicTerm => {
-              if (dateStr) {
-                const byDate = tenantTerms.find(
-                  (tr) => tr.startDate <= dateStr && dateStr <= tr.endDate
+          const matchTerm = (
+            tenantId: string,
+            termName?: string,
+            dateStr?: string
+          ): AcademicTerm | undefined => {
+            const tenantTerms = termsByTenant.get(tenantId);
+            const currentTerm = currentTermByTenant.get(tenantId);
+            if (!tenantTerms || !currentTerm) return undefined;
+            if (dateStr) {
+              const byDate = tenantTerms.find(
+                (tr) => tr.startDate <= dateStr && dateStr <= tr.endDate
+              );
+              if (byDate) return byDate;
+            }
+            if (termName) {
+              const clean = termName.trim().toLowerCase();
+              const base = clean.replace(/\s*\([^)]*\)\s*/g, '').trim();
+              const byName =
+                tenantTerms.find((tr) => tr.name.trim().toLowerCase() === clean) ||
+                tenantTerms.find(
+                  (tr) =>
+                    tr.name.trim().toLowerCase().replace(/\s*\([^)]*\)\s*/g, '').trim() === base
                 );
-                if (byDate) return byDate;
-              }
-              if (termName) {
-                const clean = termName.trim().toLowerCase();
-                const base = clean.replace(/\s*\([^)]*\)\s*/g, '').trim();
-                const byName =
-                  tenantTerms.find((tr) => tr.name.trim().toLowerCase() === clean) ||
-                  tenantTerms.find(
-                    (tr) =>
-                      tr.name.trim().toLowerCase().replace(/\s*\([^)]*\)\s*/g, '').trim() === base
-                  );
-                if (byName) return byName;
-              }
-              return currentTerm;
-            };
+              if (byName) return byName;
+            }
+            return currentTerm;
+          };
 
-            parsed.examCycles.forEach((cyc) => {
-              if (cyc.tenantId === t.id && !cyc.termId) {
-                const matched = matchTerm(cyc.term, cyc.startDate);
+          for (const cyc of parsed.examCycles) {
+            if (!cyc.termId) {
+              const matched = matchTerm(cyc.tenantId, cyc.term, cyc.startDate);
+              if (matched) {
                 cyc.termId = matched.id;
                 cyc.academicYearId = matched.academicYearId;
                 dirty = true;
               }
-            });
-            parsed.attendance.forEach((att) => {
-              if (att.tenantId === t.id && !att.termId) {
-                att.termId = matchTerm(undefined, att.date).id;
+            }
+          }
+          for (const att of parsed.attendance) {
+            if (!att.termId) {
+              const matched = matchTerm(att.tenantId, undefined, att.date);
+              if (matched) {
+                att.termId = matched.id;
                 dirty = true;
               }
-            });
-            parsed.leaveOutChits.forEach((chit) => {
-              if (chit.tenantId === t.id && !chit.termId) {
-                chit.termId = matchTerm(undefined, chit.startDate).id;
+            }
+          }
+          for (const chit of parsed.leaveOutChits) {
+            if (!chit.termId) {
+              const matched = matchTerm(chit.tenantId, undefined, chit.startDate);
+              if (matched) {
+                chit.termId = matched.id;
                 dirty = true;
               }
-            });
-            parsed.feeStructures.forEach((fsItem) => {
-              if (fsItem.tenantId === t.id && !fsItem.termId) {
-                fsItem.termId = matchTerm(fsItem.term).id;
+            }
+          }
+          for (const fsItem of parsed.feeStructures) {
+            if (!fsItem.termId) {
+              const matched = matchTerm(fsItem.tenantId, fsItem.term);
+              if (matched) {
+                fsItem.termId = matched.id;
                 dirty = true;
               }
-            });
-            parsed.invoices.forEach((inv) => {
-              if (inv.tenantId === t.id && !inv.termId) {
-                inv.termId = matchTerm(inv.term).id;
+            }
+          }
+          for (const inv of parsed.invoices) {
+            if (!inv.termId) {
+              const matched = matchTerm(inv.tenantId, inv.term);
+              if (matched) {
+                inv.termId = matched.id;
                 dirty = true;
               }
-            });
-            parsed.independentVotelines!.forEach((ivl) => {
-              if (ivl.tenantId === t.id && !ivl.termId) {
-                ivl.termId = matchTerm(ivl.term).id;
+            }
+          }
+          for (const ivl of parsed.independentVotelines!) {
+            if (!ivl.termId) {
+              const matched = matchTerm(ivl.tenantId, ivl.term);
+              if (matched) {
+                ivl.termId = matched.id;
                 dirty = true;
               }
-            });
-            parsed.feeWaivers!.forEach((wv) => {
-              if (wv.tenantId === t.id && !wv.termId) {
-                wv.termId = matchTerm(wv.term).id;
+            }
+          }
+          for (const wv of parsed.feeWaivers!) {
+            if (!wv.termId) {
+              const matched = matchTerm(wv.tenantId, wv.term);
+              if (matched) {
+                wv.termId = matched.id;
                 dirty = true;
               }
-            });
-          });
+            }
+          }
     // Parent linking migration: workspace access is now driven by Student.parentUserId only.
     // Grandfather links that previously resolved through a guardianEmail match so existing
     // parents keep access, then stop trusting the email string at read time.

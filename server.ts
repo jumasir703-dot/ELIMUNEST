@@ -65,6 +65,27 @@ interface TenantWebSocket extends WebSocket {
 const app = express();
 app.set('trust proxy', 1);
 
+// Restore /api/<subpath> when Vercel Build Output API v3 routes /api/* via ?__vercel_path=
+app.use((req, _res, next) => {
+  if (req.url.includes('__vercel_path=')) {
+    try {
+      const parsed = new URL(req.url, 'http://localhost');
+      const subPath = parsed.searchParams.get('__vercel_path');
+      if (subPath !== null) {
+        parsed.searchParams.delete('__vercel_path');
+        const cleanSub = subPath.replace(/^\/+/, '');
+        const qs = parsed.searchParams.toString();
+        const restored = `/api${cleanSub ? `/${cleanSub}` : ''}${qs ? `?${qs}` : ''}`;
+        req.url = restored;
+        req.originalUrl = restored;
+      }
+    } catch {
+      // keep original req.url if unparseable
+    }
+  }
+  next();
+});
+
 app.use(
   helmet({
     // A real CSP in production. Vite's dev server needs inline/eval for HMR, so it stays off in dev/test.
@@ -90,32 +111,54 @@ app.use(
   })
 );
 
-const configuredOrigins = (process.env.APP_URL || '')
-  .split(',')
-  .map((o) => o.trim().replace(/\/+$/, ''))
+function normalizeOriginEntry(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+const configuredOrigins = [
+  ...(process.env.APP_URL || '').split(','),
+  process.env.VERCEL_URL || '',
+  process.env.VERCEL_BRANCH_URL || '',
+  process.env.VERCEL_PROJECT_PRODUCTION_URL || '',
+]
+  .map(normalizeOriginEntry)
   .filter(Boolean);
 
 app.use(
-  cors({
-    origin(origin, callback) {
-      if (!origin) {
-        callback(null, true);
-        return;
-      }
-      const normalized = origin.replace(/\/+$/, '');
-      if (configuredOrigins.includes(normalized)) {
-        callback(null, true);
-        return;
-      }
-      if (!IS_PROD && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized)) {
-        callback(null, true);
-        return;
-      }
-      callback(new ConflictError(`CORS origin "${origin}" is not allowed.`, 403));
-    },
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-tenant-id'],
+  cors((req, callback) => {
+    const origin = req.header('origin');
+    if (!origin) {
+      callback(null, { origin: true, credentials: true });
+      return;
+    }
+    const normalized = origin.replace(/\/+$/, '');
+    const reqHost = (req.header('x-forwarded-host') || req.header('host') || '')
+      .split(',')[0]
+      .trim();
+    const reqProto = (req.header('x-forwarded-proto') || req.protocol || 'https')
+      .split(',')[0]
+      .trim();
+    const sameOriginCandidates = reqHost
+      ? [`${reqProto}://${reqHost}`, `https://${reqHost}`, `http://${reqHost}`]
+      : [];
+
+    if (
+      configuredOrigins.includes(normalized) ||
+      sameOriginCandidates.includes(normalized) ||
+      (!IS_PROD && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized))
+    ) {
+      callback(null, {
+        origin: true,
+        credentials: true,
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'x-tenant-id'],
+      });
+      return;
+    }
+    callback(new ConflictError(`CORS origin "${origin}" is not allowed.`, 403));
   })
 );
 

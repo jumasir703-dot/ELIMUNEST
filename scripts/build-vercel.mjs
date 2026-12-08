@@ -41,7 +41,6 @@ fs.writeFileSync(
       runtime: 'nodejs22.x',
       handler: 'index.mjs',
       launcherType: 'Nodejs',
-      maxDuration: 30,
     },
     null,
     2
@@ -58,14 +57,14 @@ if (fs.existsSync(path.join(snapshotSrc, 'manifest.json'))) {
   console.log(`Bundled ${manifest.tenantCount ?? 0} tenant snapshots into Vercel function.`);
 }
 
-// 3. Routing: /api/* -> function, everything else -> the SPA
+// 3. Routing: /api/* -> function (preserving subpath via __vercel_path), static assets, then SPA fallback
 fs.writeFileSync(
   path.join(out, 'config.json'),
   JSON.stringify(
     {
       version: 3,
       routes: [
-        { src: '/api/(.*)', dest: '/api' },
+        { src: '/api(?:/(.*))?', dest: '/api?__vercel_path=$1' },
         { handle: 'filesystem' },
         { src: '/(.*)', dest: '/index.html' },
       ],

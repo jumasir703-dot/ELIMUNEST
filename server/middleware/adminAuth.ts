@@ -32,6 +32,12 @@ export function isSessionSecretConfigured(): boolean {
 
 export function assertProductionSessionSecret(): void {
   if (process.env.NODE_ENV === 'production' && !isSessionSecretConfigured()) {
+    if (process.env.VERCEL) {
+      console.warn(
+        `[elimuNest] WARNING: AUTH_SESSION_SECRET is not set (or shorter than ${MIN_SECRET_LENGTH} characters). Using an ephemeral per-instance secret on Vercel; set AUTH_SESSION_SECRET in Vercel Environment Variables for persistent sessions across cold starts.`
+      );
+      return;
+    }
     throw new Error(
       `[elimuNest] FATAL: AUTH_SESSION_SECRET must be set to at least ${MIN_SECRET_LENGTH} characters in production.`
     );
@@ -43,7 +49,7 @@ assertProductionSessionSecret();
 function getSessionSecret(): string {
   const configured = getConfiguredSecret();
   if (configured) return configured;
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' && !process.env.VERCEL) {
     throw new Error(
       `[elimuNest] FATAL: AUTH_SESSION_SECRET must be set to at least ${MIN_SECRET_LENGTH} characters in production.`
     );
