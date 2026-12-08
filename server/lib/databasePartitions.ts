@@ -615,7 +615,12 @@ export function readSnapshotsFromDirectory(
       throw new Error(`Invalid snapshot path traversal: ${entry.file}`);
     }
     if (!fs.existsSync(resolved)) {
-      throw new Error(`Missing tenant snapshot file: ${entry.file}`);
+      // One missing file must not wipe every school: skip it and load the rest.
+      console.warn(
+        `[elimuNest] Tenant snapshot missing, skipping ${entry.id || entry.file} (${entry.file}). ` +
+          'Commit the file to seed-snapshots/ to restore this school.'
+      );
+      continue;
     }
     const gzBytes = fs.readFileSync(resolved);
     const jsonBuf = gunzipSync(gzBytes);
