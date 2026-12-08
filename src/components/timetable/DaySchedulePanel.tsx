@@ -43,7 +43,7 @@ export function DaySchedulePanel({ workspace, onRefresh, onNotify }: Props) {
     setClosingNote(
       tenant.dayClosingNote !== undefined ? tenant.dayClosingNote : DEFAULT_DAY_CLOSING_NOTE
     );
-  }, [tenant]);
+  }, [tenant.id, tenant.bellSchedule, tenant.dayOpeningNote, tenant.dayClosingNote]);
 
   const lessonCount = rows.filter((r) => r.kind === 'lesson').length;
 
@@ -53,7 +53,7 @@ export function DaySchedulePanel({ workspace, onRefresh, onNotify }: Props) {
       if (row.kind === 'lesson') {
         const period = p++;
         const nextLabel =
-          /^Lesson \d+$/i.test(row.label.trim()) || !row.label.trim()
+          /^Lesson(\s+\d+)?$/i.test(row.label.trim()) || !row.label.trim()
             ? `Lesson ${period}`
             : row.label;
         return {

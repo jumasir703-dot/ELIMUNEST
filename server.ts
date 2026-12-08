@@ -1834,6 +1834,29 @@ app.post('/api/timetable', ...timetableGuard, (req: AuthenticatedRequest, res, n
   }
 });
 
+const timetableAdminGuard = [
+  requireRole('Developer', 'Super Admin', 'Admin'),
+  requireModule('timetable'),
+];
+
+app.put('/api/timetable/day-schedule', ...timetableAdminGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    const tenantId = getTenantId(req);
+    res.json(store.setTimetableDaySchedule(tenantId, req.body || {}));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/timetable/subject-constraints', ...timetableAdminGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    const tenantId = getTenantId(req);
+    res.json(store.setSubjectTimetableConfig(tenantId, req.body || {}));
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.put('/api/timetable/:id', ...timetableGuard, (req: AuthenticatedRequest, res, next) => {
   try {
     const tenantId = getTenantId(req);
@@ -1869,10 +1892,6 @@ app.post('/api/timetable/generate', ...timetableGuard, (req: AuthenticatedReques
 
 // aSc-style timetabling: lesson cards, teacher availability, locking and the solver.
 // Mutations are limited to admins; teachers may only read lesson cards.
-const timetableAdminGuard = [
-  requireRole('Developer', 'Super Admin', 'Admin'),
-  requireModule('timetable'),
-];
 
 app.get('/api/timetable/lessons', ...timetableGuard, (req: AuthenticatedRequest, res, next) => {
   try {
@@ -1945,24 +1964,6 @@ app.post('/api/timetable/solve', ...timetableAdminGuard, (req: AuthenticatedRequ
   try {
     const tenantId = getTenantId(req);
     res.json(store.solveTimetableFromLessons(tenantId, req.body || {}));
-  } catch (err) {
-    next(err);
-  }
-});
-
-app.put('/api/timetable/day-schedule', ...timetableAdminGuard, (req: AuthenticatedRequest, res, next) => {
-  try {
-    const tenantId = getTenantId(req);
-    res.json(store.setTimetableDaySchedule(tenantId, req.body || {}));
-  } catch (err) {
-    next(err);
-  }
-});
-
-app.put('/api/timetable/subject-constraints', ...timetableAdminGuard, (req: AuthenticatedRequest, res, next) => {
-  try {
-    const tenantId = getTenantId(req);
-    res.json(store.setSubjectTimetableConfig(tenantId, req.body || {}));
   } catch (err) {
     next(err);
   }

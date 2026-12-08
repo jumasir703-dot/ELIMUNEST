@@ -1,9 +1,9 @@
 {
   "formatVersion": 2,
-  "exportedAt": "2026-12-08T15:49:35.273Z",
+  "exportedAt": "2026-12-08T17:31:50.339Z",
   "platformFile": "platform.json.gz",
-  "platformSha256": "7fd753068a9c49b29a88c0accc8ffaa7086dde64aec1ed4d5d9c836003d6fce5",
-  "platformCompressedBytes": 1038,
+  "platformSha256": "d06fcb6d462930b4288396b5a73d1a901339044836f0541496fbfd9f609dd5d8",
+  "platformCompressedBytes": 1060,
   "tenantCount": 12,
   "tenants": [
     {
