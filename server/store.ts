@@ -96,6 +96,7 @@ import {
   type ExpenseAttachmentType,
   type ExpenseCategory,
   type ExpenseStatus,
+  type ExpenseCategorySummaryRow,
   type FeeInvoice,
   type FeeStructure,
   type FeeVoteline,
@@ -103,11 +104,13 @@ import {
   type FeeWaiverMode,
   type FeeWaiverRecord,
   type FinanceAuditEntry,
+  type GradeExamAnalyticsRow,
   type GroupAuditAction,
   type GroupAuditEntry,
   type GroupConsolidatedAnalytics,
   type GroupDirectorAnalyticsPayload,
   type GroupDirectorGroupDescriptor,
+  type GroupReadOnlySchoolRecords,
   type GroupSchoolAnalyticsRow,
   type IndependentVotelineItem,
   type IndependentVotelinePayment,
@@ -17340,7 +17343,25 @@ export class TenantStore {
       .filter((t): t is Tenant => Boolean(t));
 
     // Aggregate per-school read-only analytics strictly scoped to selectedRaw.tenantIds
+    const cbcOrderMap = new Map<string, number>(
+      KENYAN_CBC_GRADES.map((g, idx) => [String(g), idx])
+    );
+    const sortByGradeOrder = (a: string, b: string): number => {
+      const ia = cbcOrderMap.get(a);
+      const ib = cbcOrderMap.get(b);
+      if (ia !== undefined && ib !== undefined) return ia - ib;
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+      return a.localeCompare(b);
+    };
+
     const consolidatedSubjects = new Map<string, { sumPct: number; count: number }>();
+    const consolidatedGrades = new Map<
+      string,
+      { sumPct: number; count: number; mastery: { EE: number; ME: number; AE: number; BE: number } }
+    >();
+    const consolidatedExpenseByCat = new Map<string, { amount: number; count: number }>();
+    const consolidatedAttendanceByDate = new Map<string, { present: number; total: number }>();
     const consolidatedMastery = { EE: 0, ME: 0, AE: 0, BE: 0 };
 
     let totalActiveLearners = 0;
@@ -17415,22 +17436,44 @@ export class TenantStore {
       const admissionsEnrolled = tenantAdmissions.filter((a) => a.stage === 'Enrolled').length;
       const admissionsPending = tenantAdmissions.length - admissionsEnrolled;
 
-      const timetableSlotsCount = this.state.timetable.filter((sl) => sl.tenantId === tid).length;
+      const tenantTimetable = this.state.timetable.filter((sl) => sl.tenantId === tid);
+      const timetableSlotsCount = tenantTimetable.length;
 
       // Student Attendance
       const tenantAtt = this.state.attendance.filter((a) => a.tenantId === tid);
       let stuPresent = 0;
       let stuLate = 0;
       let stuAbsent = 0;
+      const schoolAttByDate = new Map<string, { present: number; total: number }>();
       for (const rec of tenantAtt) {
+        const isPresent = rec.status === 'Present' || rec.status === 'Late';
         if (rec.status === 'Present') stuPresent += 1;
         else if (rec.status === 'Late') stuLate += 1;
         else stuAbsent += 1;
+
+        const dSchool = schoolAttByDate.get(rec.date) || { present: 0, total: 0 };
+        dSchool.total += 1;
+        if (isPresent) dSchool.present += 1;
+        schoolAttByDate.set(rec.date, dSchool);
+
+        const dCons = consolidatedAttendanceByDate.get(rec.date) || { present: 0, total: 0 };
+        dCons.total += 1;
+        if (isPresent) dCons.present += 1;
+        consolidatedAttendanceByDate.set(rec.date, dCons);
       }
       const studentAttendanceRatePct =
         tenantAtt.length > 0
           ? Math.round(((stuPresent + stuLate) / tenantAtt.length) * 1000) / 10
           : 0;
+      const dailyTrend = Array.from(schoolAttByDate.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .slice(-10)
+        .map(([date, counts]) => ({
+          date,
+          ratePct: counts.total > 0 ? Math.round((counts.present / counts.total) * 1000) / 10 : 0,
+          present: counts.present,
+          total: counts.total,
+        }));
 
       // Staff Attendance
       const tenantStaffAtt = (this.state.staffAttendance || []).filter((a) => a.tenantId === tid);
@@ -17460,9 +17503,22 @@ export class TenantStore {
 
       const mastery = { EE: 0, ME: 0, AE: 0, BE: 0 };
       const subjectAgg = new Map<string, { sumPct: number; count: number }>();
-      const gradeAgg = new Map<string, { sumPct: number; count: number }>();
+      const gradeAgg = new Map<
+        string,
+        { sumPct: number; count: number; mastery: { EE: number; ME: number; AE: number; BE: number } }
+      >();
+      const cycleStats = new Map<string, { sumPct: number; count: number }>();
       let schoolScoreSum = 0;
       let schoolScoreCount = 0;
+
+      for (const res of allResults) {
+        const max = res.maxScore > 0 ? res.maxScore : 100;
+        const pct = Math.max(0, Math.min(100, (res.score / max) * 100));
+        const cCur = cycleStats.get(res.examCycleId) || { sumPct: 0, count: 0 };
+        cCur.sumPct += pct;
+        cCur.count += 1;
+        cycleStats.set(res.examCycleId, cCur);
+      }
 
       for (const res of resultsForStats) {
         const max = res.maxScore > 0 ? res.maxScore : 100;
@@ -17497,10 +17553,25 @@ export class TenantStore {
         cSub.count += 1;
         consolidatedSubjects.set(res.subject, cSub);
 
-        const grCur = gradeAgg.get(res.grade) || { sumPct: 0, count: 0 };
+        const grCur = gradeAgg.get(res.grade) || {
+          sumPct: 0,
+          count: 0,
+          mastery: { EE: 0, ME: 0, AE: 0, BE: 0 },
+        };
         grCur.sumPct += pct;
         grCur.count += 1;
+        grCur.mastery[topLevel] += 1;
         gradeAgg.set(res.grade, grCur);
+
+        const cGrade = consolidatedGrades.get(res.grade) || {
+          sumPct: 0,
+          count: 0,
+          mastery: { EE: 0, ME: 0, AE: 0, BE: 0 },
+        };
+        cGrade.sumPct += pct;
+        cGrade.count += 1;
+        cGrade.mastery[topLevel] += 1;
+        consolidatedGrades.set(res.grade, cGrade);
       }
 
       const meanScorePct =
@@ -17513,17 +17584,18 @@ export class TenantStore {
           entries: val.count,
         }))
         .sort((a, b) => b.meanPct - a.meanPct)
-        .slice(0, 8);
+        .slice(0, 10);
 
-      const gradeMeans = Array.from(gradeAgg.entries())
+      const gradeMeans: GradeExamAnalyticsRow[] = Array.from(gradeAgg.entries())
         .map(([grade, val]) => ({
           grade,
           meanPct: Math.round((val.sumPct / val.count) * 10) / 10,
           entries: val.count,
+          masteryDistribution: { ...val.mastery },
         }))
-        .sort((a, b) => b.meanPct - a.meanPct);
+        .sort((a, b) => sortByGradeOrder(a.grade, b.grade));
 
-      // Finance & Fees
+      // Finance, Fees & Expenses
       const tenantInvoices = this.state.invoices.filter((i) => i.tenantId === tid);
       const schoolBilled = tenantInvoices.reduce((s, i) => s + (i.totalAmount || 0), 0);
       const schoolCollected = tenantInvoices.reduce((s, i) => s + (i.paidAmount || 0), 0);
@@ -17534,15 +17606,193 @@ export class TenantStore {
       const schoolCollectionRate =
         schoolBilled > 0 ? Math.round((schoolCollected / schoolBilled) * 1000) / 10 : 0;
 
+      let paidInvoicesAmount = 0;
+      let pendingInvoicesAmount = 0;
+      let overdueInvoicesAmount = 0;
+      const invoiceStatusCounts = { paid: 0, partial: 0, pending: 0, overdue: 0 };
+      for (const inv of tenantInvoices) {
+        if (inv.status === 'Paid') {
+          invoiceStatusCounts.paid += 1;
+          paidInvoicesAmount += inv.totalAmount || 0;
+        } else if (inv.status === 'Partial') {
+          invoiceStatusCounts.partial += 1;
+          paidInvoicesAmount += inv.paidAmount || 0;
+          pendingInvoicesAmount += Math.max(0, (inv.totalAmount || 0) - (inv.paidAmount || 0));
+        } else if (inv.status === 'Overdue') {
+          invoiceStatusCounts.overdue += 1;
+          overdueInvoicesAmount += Math.max(0, (inv.totalAmount || 0) - (inv.paidAmount || 0));
+        } else {
+          invoiceStatusCounts.pending += 1;
+          pendingInvoicesAmount += Math.max(0, (inv.totalAmount || 0) - (inv.paidAmount || 0));
+        }
+      }
+
       const waiversTotal = (this.state.feeWaivers || [])
         .filter((w) => w.tenantId === tid)
         .reduce((s, w) => s + (w.discountAmount || 0), 0);
       const creditNotesTotal = (this.state.creditNotes || [])
         .filter((c) => c.tenantId === tid)
         .reduce((s, c) => s + (c.amount || 0), 0);
-      const expensesTotal = this.state.expenses
-        .filter((e) => e.tenantId === tid && !e.voided)
-        .reduce((s, e) => s + (e.amount || 0), 0);
+
+      const tenantExpensesAll = this.state.expenses.filter((e) => e.tenantId === tid);
+      const activeExpenses = tenantExpensesAll.filter((e) => !e.voided);
+      const expensesTotal = activeExpenses.reduce((s, e) => s + (e.amount || 0), 0);
+
+      const schoolExpenseCatMap = new Map<string, { amount: number; count: number }>();
+      for (const exp of activeExpenses) {
+        const cat = exp.category || 'Administration & Statutory';
+        const cur = schoolExpenseCatMap.get(cat) || { amount: 0, count: 0 };
+        cur.amount += exp.amount || 0;
+        cur.count += 1;
+        schoolExpenseCatMap.set(cat, cur);
+
+        const cCur = consolidatedExpenseByCat.get(cat) || { amount: 0, count: 0 };
+        cCur.amount += exp.amount || 0;
+        cCur.count += 1;
+        consolidatedExpenseByCat.set(cat, cCur);
+      }
+
+      const expenseByCategory: ExpenseCategorySummaryRow[] = Array.from(
+        schoolExpenseCatMap.entries()
+      )
+        .map(([category, val]) => ({ category, amount: val.amount, count: val.count }))
+        .sort((a, b) => b.amount - a.amount);
+
+      const tenantFeeStructures = this.state.feeStructures
+        .filter((fsItem) => fsItem.tenantId === tid)
+        .sort((a, b) => sortByGradeOrder(a.grade, b.grade));
+
+      const tenantAnnouncements = this.state.announcements
+        .filter((ann) => ann.tenantId === tid)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+      const readOnlyRecords: GroupReadOnlySchoolRecords = {
+        students: tenantStudents
+          .slice()
+          .sort((a, b) => {
+            const gCmp = sortByGradeOrder(a.grade, b.grade);
+            return gCmp !== 0 ? gCmp : a.fullName.localeCompare(b.fullName);
+          })
+          .map((s) => ({
+            id: s.id,
+            studentCode: s.studentCode,
+            upi: s.upi,
+            fullName: s.fullName,
+            grade: s.grade,
+            section: s.section,
+            gender: s.gender,
+            status: s.status,
+            guardianName: s.guardianName,
+            guardianPhone: s.guardianPhone,
+            enrolledAt: s.enrolledAt,
+          })),
+        teachers: tenant.teachers.map((t) => ({
+          id: t.id,
+          name: t.name,
+          email: t.email,
+          phone: t.phone,
+          department: t.department,
+          subjects: [...(t.subjects || [])],
+        })),
+        nonTeachingStaff: (tenant.nonTeachingStaff || []).map((nt) => ({
+          id: nt.id,
+          name: nt.name,
+          role: nt.role,
+          department: nt.department,
+          phone: nt.phone,
+          email: nt.email,
+        })),
+        admissions: tenantAdmissions
+          .slice()
+          .sort((a, b) => b.submittedAt.localeCompare(a.submittedAt))
+          .map((a) => ({
+            id: a.id,
+            applicationCode: a.applicationCode,
+            studentName: a.studentName,
+            targetGrade: a.targetGrade,
+            assignedSection: a.assignedSection,
+            stage: a.stage,
+            guardianName: a.guardianName,
+            submittedAt: a.submittedAt,
+          })),
+        examCycles: tenantCycles
+          .slice()
+          .sort((a, b) => b.startDate.localeCompare(a.startDate))
+          .map((c) => {
+            const st = cycleStats.get(c.id);
+            return {
+              id: c.id,
+              title: c.title,
+              term: c.term,
+              startDate: c.startDate,
+              endDate: c.endDate,
+              status: c.status,
+              resultsCount: st?.count || 0,
+              meanScorePct: st && st.count > 0 ? Math.round((st.sumPct / st.count) * 10) / 10 : 0,
+            };
+          }),
+        feeStructures: tenantFeeStructures,
+        invoices: tenantInvoices
+          .slice()
+          .sort((a, b) => b.balance - a.balance || b.createdAt.localeCompare(a.createdAt))
+          .map((inv) => ({
+            id: inv.id,
+            invoiceNumber: inv.invoiceNumber,
+            studentId: inv.studentId,
+            studentName: inv.studentName,
+            studentCode: inv.studentCode,
+            grade: inv.grade,
+            term: inv.term,
+            totalAmount: inv.totalAmount,
+            paidAmount: inv.paidAmount,
+            balance: Math.max(0, (inv.totalAmount || 0) - (inv.paidAmount || 0)),
+            waiverTotal: inv.waiverTotal || 0,
+            creditNotesTotal: inv.creditNotesTotal || 0,
+            status: inv.status,
+            dueDate: inv.dueDate,
+          })),
+        expenses: tenantExpensesAll
+          .slice()
+          .sort((a, b) => b.expenseDate.localeCompare(a.expenseDate))
+          .map((exp) => ({
+            id: exp.id,
+            voucherNumber: exp.voucherNumber,
+            title: exp.title,
+            category: exp.category,
+            vendor: exp.vendor,
+            amount: exp.amount,
+            paymentMethod: exp.paymentMethod,
+            reference: exp.reference,
+            expenseDate: exp.expenseDate,
+            status: exp.status,
+            recordedBy: exp.recordedBy,
+            voided: exp.voided,
+          })),
+        timetableSlots: tenantTimetable
+          .slice()
+          .sort((a, b) => a.day.localeCompare(b.day) || a.period - b.period)
+          .map((sl) => ({
+            id: sl.id,
+            day: sl.day,
+            period: sl.period,
+            startTime: sl.startTime,
+            endTime: sl.endTime,
+            grade: sl.grade,
+            section: sl.section,
+            subject: sl.subject,
+            teacherName: sl.teacherName,
+            room: sl.room,
+          })),
+        announcements: tenantAnnouncements.slice(0, 30).map((ann) => ({
+          id: ann.id,
+          title: ann.title,
+          body: ann.body,
+          audience: ann.audience,
+          priority: ann.priority,
+          authorName: ann.authorName,
+          createdAt: ann.createdAt,
+        })),
+      };
 
       // Update consolidated accumulators
       totalActiveLearners += activeList.length;
@@ -17607,6 +17857,7 @@ export class TenantStore {
           staffLate: stfLate,
           staffAbsent: stfAbsent,
           staffAttendanceRatePct,
+          dailyTrend,
         },
         performance: {
           examCyclesCount: tenantCycles.length,
@@ -17626,7 +17877,13 @@ export class TenantStore {
           creditNotesTotal,
           expensesTotal,
           netPosition: schoolCollected - expensesTotal,
+          paidInvoicesAmount,
+          pendingInvoicesAmount,
+          overdueInvoicesAmount,
+          invoiceStatusCounts,
+          expenseByCategory,
         },
+        readOnlyRecords,
       };
     });
 
@@ -17637,7 +17894,34 @@ export class TenantStore {
         entries: val.count,
       }))
       .sort((a, b) => b.meanPct - a.meanPct)
-      .slice(0, 8);
+      .slice(0, 10);
+
+    const consolidatedGradeMeans: GradeExamAnalyticsRow[] = Array.from(
+      consolidatedGrades.entries()
+    )
+      .map(([grade, val]) => ({
+        grade,
+        meanPct: Math.round((val.sumPct / val.count) * 10) / 10,
+        entries: val.count,
+        masteryDistribution: { ...val.mastery },
+      }))
+      .sort((a, b) => sortByGradeOrder(a.grade, b.grade));
+
+    const consolidatedExpenseCategories: ExpenseCategorySummaryRow[] = Array.from(
+      consolidatedExpenseByCat.entries()
+    )
+      .map(([category, val]) => ({ category, amount: val.amount, count: val.count }))
+      .sort((a, b) => b.amount - a.amount);
+
+    const attendanceTrend = Array.from(consolidatedAttendanceByDate.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .slice(-10)
+      .map(([date, counts]) => ({
+        date,
+        ratePct: counts.total > 0 ? Math.round((counts.present / counts.total) * 1000) / 10 : 0,
+        present: counts.present,
+        total: counts.total,
+      }));
 
     const consolidated: GroupConsolidatedAnalytics = {
       schoolCount: schools.length,
@@ -17661,12 +17945,14 @@ export class TenantStore {
       staffTotalRecords: staffAttTotal,
       staffAttendanceRatePct:
         staffAttTotal > 0 ? Math.round((staffAttPresentOrLate / staffAttTotal) * 1000) / 10 : 0,
+      attendanceTrend,
       totalExamCycles,
       publishedExamCycles,
       totalExamResults,
       meanScorePct: examPctCount > 0 ? Math.round((examPctSum / examPctCount) * 10) / 10 : 0,
       masteryDistribution: consolidatedMastery,
       topSubjects,
+      gradeMeans: consolidatedGradeMeans,
       primaryCurrency: schools[0]?.currency || selectedRaw.pricing?.currency || 'KES',
       totalBilled,
       totalCollected,
@@ -17677,6 +17963,7 @@ export class TenantStore {
       totalCreditNotes,
       totalExpenses,
       netPosition: totalCollected - totalExpenses,
+      expenseByCategory: consolidatedExpenseCategories,
     };
 
     return {
@@ -17694,6 +17981,195 @@ export class TenantStore {
       selectedGroup: toDescriptor(selectedRaw),
       consolidated,
       schools,
+    };
+  }
+
+  private sanitizeTenantForReadOnlyDirector(tenant: Tenant): Tenant {
+    if (!tenant.mpesaConfig) return tenant;
+    return {
+      ...tenant,
+      mpesaConfig: {
+        enabled: Boolean(tenant.mpesaConfig.enabled),
+        environment: tenant.mpesaConfig.environment,
+        paybillNumber: tenant.mpesaConfig.paybillNumber,
+        accountName: tenant.mpesaConfig.accountName,
+        accountReferenceFormat: tenant.mpesaConfig.accountReferenceFormat,
+        hasWebhookSecret: Boolean(tenant.mpesaConfig.hasWebhookSecret),
+        settlementBank: tenant.mpesaConfig.settlementBank,
+        updatedAt: tenant.mpesaConfig.updatedAt,
+      },
+    };
+  }
+
+  getGroupDirectorSchoolWorkspace(
+    userId: string,
+    tenantId: string,
+    requestedGroupId?: string
+  ): TenantWorkspaceData {
+    const directorStored = (this.state.users || []).find(
+      (u) => u.id === userId && u.role === 'Group Director'
+    );
+    if (!directorStored || directorStored.status !== 'Active') {
+      throw new ConflictError('Group Director account is disabled or not found.', 403);
+    }
+
+    const assignedGroupsAll = (this.state.schoolGroups || []).filter((g) =>
+      (g.directorUserIds || []).includes(directorStored.id)
+    );
+
+    if (requestedGroupId) {
+      const targetGroup = (this.state.schoolGroups || []).find((g) => g.id === requestedGroupId);
+      if (!targetGroup || !(targetGroup.directorUserIds || []).includes(directorStored.id)) {
+        throw new ConflictError(
+          'Forbidden: You do not have permission to view schools for that School Group.',
+          403
+        );
+      }
+      if (targetGroup.status === 'Suspended') {
+        throw new ConflictError(
+          `School Group "${targetGroup.name}" access is currently suspended by platform administration.`,
+          403,
+          'GROUP_SUSPENDED'
+        );
+      }
+      if (!(targetGroup.tenantIds || []).includes(tenantId)) {
+        throw new ConflictError(
+          'Forbidden: Requested school campus does not belong to the selected School Group.',
+          403
+        );
+      }
+    } else {
+      const activeGroups = assignedGroupsAll.filter((g) => g.status === 'Active');
+      if (assignedGroupsAll.length > 0 && activeGroups.length === 0) {
+        throw new ConflictError(
+          'Access to your assigned School Group(s) is currently suspended by platform administration.',
+          403,
+          'GROUP_SUSPENDED'
+        );
+      }
+      if (!activeGroups.some((g) => (g.tenantIds || []).includes(tenantId))) {
+        throw new ConflictError(
+          'Forbidden: You do not have permission to view this school campus.',
+          403
+        );
+      }
+    }
+
+    const rawTenant = this.requireTenant(tenantId);
+    const tenant = this.sanitizeTenantForReadOnlyDirector(rawTenant);
+
+    const tenantStudentsAll = this.state.students.filter((s) => s.tenantId === tenantId);
+    const allStudents = tenantStudentsAll.filter((s) => !s.deleted);
+    const archivedStudentsCount = tenantStudentsAll.filter((s) => Boolean(s.deleted)).length;
+    const allYears = (this.state.academicYears || []).filter((y) => y.tenantId === tenantId);
+    const allTerms = (this.state.academicTerms || []).filter((t) => t.tenantId === tenantId);
+    const allLifecycleAudit = (this.state.lifecycleAuditLogs || [])
+      .filter((l) => l.tenantId === tenantId)
+      .slice(0, 200);
+    const allAdmissions = this.state.admissions.filter((a) => a.tenantId === tenantId);
+    const allTimetable = this.state.timetable.filter((t) => t.tenantId === tenantId);
+    const allAttendance = this.state.attendance.filter((a) => a.tenantId === tenantId);
+    const allStaffAttendance = this.state.staffAttendance.filter((a) => a.tenantId === tenantId);
+    const allTeacherLessonAttendance = (this.state.teacherLessonAttendance || []).filter(
+      (a) => a.tenantId === tenantId
+    );
+    const allLeaveChits = this.state.leaveOutChits.filter((c) => c.tenantId === tenantId);
+    const allTeacherLeaveChits = (this.state.teacherLeaveOutChits || []).filter(
+      (c) => c.tenantId === tenantId
+    );
+    const allExamCycles = this.state.examCycles.filter((e) => e.tenantId === tenantId);
+    const allExamResults = this.state.examResults.filter((r) => r.tenantId === tenantId);
+    const allProgressiveReports = (this.state.progressiveReports || []).filter(
+      (p) => p.tenantId === tenantId
+    );
+    const allFeeStructures = this.state.feeStructures.filter((f) => f.tenantId === tenantId);
+    const allInvoices = this.state.invoices.filter((i) => i.tenantId === tenantId);
+    const allCreditNotes = (this.state.creditNotes || []).filter((c) => c.tenantId === tenantId);
+    const allFeeWaivers = (this.state.feeWaivers || []).filter((w) => w.tenantId === tenantId);
+    const allVotelines = (this.state.independentVotelines || []).filter(
+      (v) => v.tenantId === tenantId && !v.voided
+    );
+    const allMpesa = (this.state.mpesaTransactions || []).filter((m) => m.tenantId === tenantId);
+    const allExpenses = this.state.expenses.filter((e) => e.tenantId === tenantId && !e.voided);
+    const allEtims = (this.state.etimsChecks || []).filter(
+      (e) => e.tenantId === tenantId && !e.voided
+    );
+    const allRecon = (this.state.reconciliationLines || []).filter(
+      (r) => r.tenantId === tenantId && !r.voided
+    );
+    const allPayroll = (this.state.payrollEntries || []).filter(
+      (p) => p.tenantId === tenantId && !p.voided
+    );
+    const allBudgets = (this.state.budgets || []).filter((b) => b.tenantId === tenantId);
+    const allApprovals = (this.state.approvalRecords || []).filter(
+      (a) => a.tenantId === tenantId && !a.voided
+    );
+    const allFinanceAudit = (this.state.financeAuditLogs || [])
+      .filter((f) => f.tenantId === tenantId)
+      .slice(0, 150);
+    const statutoryRateSchedules =
+      this.state.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES;
+    const allAnnouncements = this.state.announcements.filter((a) => a.tenantId === tenantId);
+    const allMessages = this.state.messages.filter((m) => m.tenantId === tenantId);
+    const allWhatsapp = (this.state.whatsappDispatches || []).filter(
+      (w) => w.tenantId === tenantId
+    );
+    const allNotifications = this.state.notifications.filter((n) => n.tenantId === tenantId);
+    const allSchemes = (this.state.schemesOfWork || []).filter((s) => s.tenantId === tenantId);
+    const allLessonPlans = (this.state.lessonPlans || []).filter((l) => l.tenantId === tenantId);
+    const allRecordsOfWork = (this.state.recordsOfWork || []).filter(
+      (r) => r.tenantId === tenantId
+    );
+    const allLessonNotes = (this.state.lessonNotes || [])
+      .filter((n) => n.tenantId === tenantId)
+      .map((n) => ({
+        ...n,
+        submissionStatus:
+          n.submissionStatus ||
+          (n.status === 'Submitted' || n.status === 'Approved' ? 'Submitted' : 'Not Submitted'),
+        remarks: n.remarks ?? n.reviewFeedback ?? undefined,
+      }));
+
+    return {
+      tenant,
+      tenants: [tenant],
+      academicYears: allYears,
+      academicTerms: allTerms,
+      students: allStudents,
+      archivedStudentsCount,
+      lifecycleAuditLogs: allLifecycleAudit,
+      admissions: allAdmissions,
+      timetable: allTimetable,
+      attendance: allAttendance,
+      staffAttendance: allStaffAttendance,
+      teacherLessonAttendance: allTeacherLessonAttendance,
+      leaveOutChits: allLeaveChits,
+      teacherLeaveOutChits: allTeacherLeaveChits,
+      examCycles: allExamCycles,
+      examResults: allExamResults,
+      progressiveReports: allProgressiveReports,
+      feeStructures: allFeeStructures,
+      invoices: allInvoices,
+      creditNotes: allCreditNotes,
+      feeWaivers: allFeeWaivers,
+      independentVotelines: allVotelines,
+      mpesaTransactions: allMpesa,
+      expenses: allExpenses,
+      etimsChecks: allEtims,
+      reconciliationLines: allRecon,
+      payrollEntries: allPayroll,
+      budgets: allBudgets,
+      approvalRecords: allApprovals,
+      financeAuditLogs: allFinanceAudit,
+      statutoryRateSchedules,
+      announcements: allAnnouncements,
+      messages: allMessages,
+      whatsappDispatches: allWhatsapp,
+      notifications: allNotifications,
+      schemesOfWork: allSchemes,
+      lessonPlans: allLessonPlans,
+      recordsOfWork: allRecordsOfWork,
+      lessonNotes: allLessonNotes,
     };
   }
 }

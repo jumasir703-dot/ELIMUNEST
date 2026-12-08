@@ -640,7 +640,7 @@ export function ExamsModule({
     guardianPhone: string;
     messagePreview: string;
   }) {
-    if (!activeCycle) return;
+    if (!activeCycle || isReadOnlyViewer) return;
     try {
       await saasApi.logWhatsAppDispatch(tenant.id, {
         category: 'Report Card',
@@ -1872,30 +1872,31 @@ export function ExamsModule({
                       <Copy className="h-3 w-3" />
                       Copy Text
                     </button>
-                    {reportCardData.whatsappUrl ? (
-                      <a
-                        href={reportCardData.whatsappUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={() => {
-                          void recordReportCardDispatch({
-                            studentId: reportCardData.student.id,
-                            studentName: reportCardData.student.fullName,
-                            guardianName: reportCardData.guardianContact.guardianName,
-                            guardianPhone: reportCardData.effectivePhone,
-                            messagePreview: reportCardData.whatsappMessage,
-                          });
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
-                      >
-                        <MessageCircle className="h-3.5 w-3.5" />
-                        Open WhatsApp &amp; Send
-                      </a>
-                    ) : (
-                      <span className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
-                        Enter a valid guardian phone number below
-                      </span>
-                    )}
+                    {!isReadOnlyViewer &&
+                      (reportCardData.whatsappUrl ? (
+                        <a
+                          href={reportCardData.whatsappUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => {
+                            void recordReportCardDispatch({
+                              studentId: reportCardData.student.id,
+                              studentName: reportCardData.student.fullName,
+                              guardianName: reportCardData.guardianContact.guardianName,
+                              guardianPhone: reportCardData.effectivePhone,
+                              messagePreview: reportCardData.whatsappMessage,
+                            });
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          Open WhatsApp &amp; Send
+                        </a>
+                      ) : (
+                        <span className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                          Enter a valid guardian phone number below
+                        </span>
+                      ))}
                   </div>
                 </div>
 
@@ -2467,31 +2468,32 @@ export function ExamsModule({
                                 Sent {formatDateShort(item.dispatch.sentAt)}
                               </span>
                             )}
-                            {item.waUrl ? (
-                              <a
-                                href={item.waUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void recordReportCardDispatch({
-                                    studentId: stu.id,
-                                    studentName: stu.fullName,
-                                    guardianName: item.contact.guardianName,
-                                    guardianPhone: item.contact.guardianPhone,
-                                    messagePreview: item.message,
-                                  });
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white whitespace-nowrap hover:bg-emerald-700"
-                              >
-                                <MessageCircle className="h-3 w-3" />
-                                Send
-                              </a>
-                            ) : (
-                              <span className="text-[11px] text-amber-600 dark:text-amber-400">
-                                No Phone
-                              </span>
-                            )}
+                            {!isReadOnlyViewer &&
+                              (item.waUrl ? (
+                                <a
+                                  href={item.waUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void recordReportCardDispatch({
+                                      studentId: stu.id,
+                                      studentName: stu.fullName,
+                                      guardianName: item.contact.guardianName,
+                                      guardianPhone: item.contact.guardianPhone,
+                                      messagePreview: item.message,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white whitespace-nowrap hover:bg-emerald-700"
+                                >
+                                  <MessageCircle className="h-3 w-3" />
+                                  Send
+                                </a>
+                              ) : (
+                                <span className="text-[11px] text-amber-600 dark:text-amber-400">
+                                  No Phone
+                                </span>
+                              ))}
                           </div>
                         </div>
                       );
@@ -2546,7 +2548,7 @@ export function ExamsModule({
                         Copy Text
                       </button>
 
-                      {activeQueueItem.waUrl && (
+                      {!isReadOnlyViewer && activeQueueItem.waUrl && (
                         <a
                           href={activeQueueItem.waUrl}
                           target="_blank"

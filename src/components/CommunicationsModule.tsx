@@ -32,7 +32,7 @@ export function CommunicationsModule({
   const isReadOnlyViewer = Boolean(readOnly) || currentRole === 'Parent' || currentRole === 'Student';
 
   const [activeChannel, setActiveChannel] = useState(
-    isReadOnlyViewer ? 'Parent Liaison' : CHANNELS[0]
+    currentRole === 'Parent' || currentRole === 'Student' ? 'Parent Liaison' : CHANNELS[0]
   );
   const [searchFilter, setSearchFilter] = useState('');
   const [messageText, setMessageText] = useState('');
@@ -120,6 +120,7 @@ export function CommunicationsModule({
   }
 
   async function handleMarkAllRead() {
+    if (isReadOnlyViewer) return;
     try {
       await saasApi.markNotificationsRead(tenant.id);
       await onRefresh();
@@ -367,12 +368,14 @@ export function CommunicationsModule({
                   Real-Time Notification Stream
                 </h2>
               </div>
-              <button
-                onClick={handleMarkAllRead}
-                className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
-              >
-                Mark all read
-              </button>
+              {!isReadOnlyViewer && (
+                <button
+                  onClick={handleMarkAllRead}
+                  className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  Mark all read
+                </button>
+              )}
             </div>
             <div className="mt-4 max-h-72 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
               {notifications.map((n) => (

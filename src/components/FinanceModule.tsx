@@ -177,7 +177,10 @@ export function FinanceModule({
         currentRole === 'Developer' ||
         currentRole === 'Bursar'));
   const canViewAudit =
-    currentRole === 'Admin' || currentRole === 'Super Admin' || currentRole === 'Developer';
+    currentRole === 'Admin' ||
+    currentRole === 'Super Admin' ||
+    currentRole === 'Developer' ||
+    currentRole === 'Group Director';
 
   const activeExpenses = useMemo(
     () => expenses.filter((e) => !e.voided),
@@ -211,6 +214,11 @@ export function FinanceModule({
 
   useEffect(() => {
     if (subModule !== 'audit' || !canViewAudit) return;
+    if (readOnly || currentRole === 'Group Director') {
+      setAuditLogs(workspace.financeAuditLogs || []);
+      setAuditLoading(false);
+      return;
+    }
     let cancelled = false;
     setAuditLoading(true);
     saasApi
@@ -229,7 +237,7 @@ export function FinanceModule({
     return () => {
       cancelled = true;
     };
-  }, [subModule, canViewAudit, tenant.id, onNotify]);
+  }, [subModule, canViewAudit, readOnly, currentRole, tenant.id, workspace.financeAuditLogs, onNotify]);
 
   const docsModalExpense = useMemo(
     () => activeExpenses.find((e) => e.id === docsModalExpenseId) || null,

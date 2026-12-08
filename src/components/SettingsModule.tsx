@@ -856,7 +856,9 @@ export function SettingsModule({
         <div className="flex items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
           <Lock className="h-4 w-4 shrink-0" />
           <span>
-            Tenant governance and metadata updates are protected by the backend Admin Service Layer. Sign in with an <strong>Admin</strong> or <strong>Super Admin</strong> institutional account to save changes.
+            {currentRole === 'Group Director'
+              ? 'Read-Only Group Director Scope: Campus governance, staff directory, subjects, academic terms, and billing settings are visible for inspection only.'
+              : 'Tenant governance and metadata updates are protected by the backend Admin Service Layer. Sign in with an Admin or Super Admin institutional account to save changes.'}
           </span>
         </div>
       )}
@@ -882,9 +884,10 @@ export function SettingsModule({
               </label>
               <input
                 type="text"
+                disabled={!canMutateTenant}
                 value={tenantForm.name}
                 onChange={(e) => setTenantForm({ ...tenantForm, name: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
             <div>
@@ -893,10 +896,11 @@ export function SettingsModule({
               </label>
               <input
                 type="text"
+                disabled={!canMutateTenant}
                 value={tenantForm.emailDomain}
                 onChange={(e) => setTenantForm({ ...tenantForm, emailDomain: e.target.value })}
                 placeholder="oakridge.ac.ke"
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
             <div>
@@ -905,9 +909,10 @@ export function SettingsModule({
               </label>
               <input
                 type="text"
+                disabled={!canMutateTenant}
                 value={tenantForm.curriculum}
                 onChange={(e) => setTenantForm({ ...tenantForm, curriculum: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
             <div>
@@ -916,9 +921,10 @@ export function SettingsModule({
               </label>
               <input
                 type="text"
+                disabled={!canMutateTenant}
                 value={tenantForm.location}
                 onChange={(e) => setTenantForm({ ...tenantForm, location: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
             <div>
@@ -927,9 +933,10 @@ export function SettingsModule({
               </label>
               <input
                 type="text"
+                disabled={!canMutateTenant}
                 value={tenantForm.academicYear}
                 onChange={(e) => setTenantForm({ ...tenantForm, academicYear: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
             <div>
@@ -938,9 +945,10 @@ export function SettingsModule({
               </label>
               <input
                 type="text"
+                disabled={!canMutateTenant}
                 value={tenantForm.currentTerm}
                 onChange={(e) => setTenantForm({ ...tenantForm, currentTerm: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
             <div>
@@ -948,6 +956,7 @@ export function SettingsModule({
                 Billing Currency
               </label>
               <select
+                disabled={!canMutateTenant}
                 value={tenantForm.currency}
                 onChange={(e) =>
                   setTenantForm({
@@ -955,7 +964,7 @@ export function SettingsModule({
                     currency: e.target.value as CurrencyCode,
                   })
                 }
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               >
                 <option value="KES">KES (Kenya Shilling)</option>
                 <option value="USD">USD (US Dollar)</option>
@@ -967,10 +976,11 @@ export function SettingsModule({
               </label>
               <input
                 type="tel"
+                disabled={!canMutateTenant}
                 value={tenantForm.contactPhone}
                 onChange={(e) => setTenantForm({ ...tenantForm, contactPhone: e.target.value })}
                 placeholder="+254 712 408 100"
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
             <div>
@@ -979,10 +989,11 @@ export function SettingsModule({
               </label>
               <input
                 type="email"
+                disabled={!canMutateTenant}
                 value={tenantForm.contactEmail}
                 onChange={(e) => setTenantForm({ ...tenantForm, contactEmail: e.target.value })}
                 placeholder={`info@${domainSuffix}`}
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
             <div className="sm:col-span-2">
@@ -991,103 +1002,105 @@ export function SettingsModule({
               </label>
               <input
                 type="text"
+                disabled={!canMutateTenant}
                 value={tenantForm.postalAddress}
                 onChange={(e) => setTenantForm({ ...tenantForm, postalAddress: e.target.value })}
                 placeholder="P.O. Box 14820-00800, Westlands, Nairobi"
-                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm disabled:opacity-70 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
           </div>
 
-          <button
-            type="submit"
-            disabled={saving || !canMutateTenant}
-            className="mt-5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            {saving ? 'Saving...' : 'Save Tenant Configuration'}
-          </button>
+          {canMutateTenant && (
+            <button
+              type="submit"
+              disabled={saving}
+              className="mt-5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {saving ? 'Saving...' : 'Save Tenant Configuration'}
+            </button>
+          )}
 
           {/* Faculty & Room Catalog Adders */}
-          <div className="mt-7 space-y-4 border-t border-slate-100 pt-5 dark:border-slate-800">
-            <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-              Quick Add Faculty, Rooms & Subjects
-            </h3>
+          {canMutateTenant && (
+            <div className="mt-7 space-y-4 border-t border-slate-100 pt-5 dark:border-slate-800">
+              <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Quick Add Faculty, Rooms & Subjects
+              </h3>
 
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
-              <input
-                type="text"
-                value={newTeacher.name}
-                onChange={(e) => setNewTeacher({ ...newTeacher, name: e.target.value })}
-                placeholder="Faculty name"
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-              />
-              <input
-                type="tel"
-                value={newTeacher.phone}
-                onChange={(e) => setNewTeacher({ ...newTeacher, phone: e.target.value })}
-                placeholder="Phone (+254 7...)"
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-              />
-              <input
-                type="text"
-                value={newTeacher.department}
-                onChange={(e) => setNewTeacher({ ...newTeacher, department: e.target.value })}
-                placeholder="Department"
-                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-              />
-              <button
-                type="button"
-                disabled={!canMutateTenant}
-                onClick={() => {
-                  if (newTeacher.name.trim()) handleAddResource({ addTeacher: newTeacher });
-                }}
-                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                + Add Faculty
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <div className="flex gap-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
                 <input
                   type="text"
-                  value={newRoom}
-                  onChange={(e) => setNewRoom(e.target.value)}
-                  placeholder="New room (e.g. Lab D4)"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  value={newTeacher.name}
+                  onChange={(e) => setNewTeacher({ ...newTeacher, name: e.target.value })}
+                  placeholder="Faculty name"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                />
+                <input
+                  type="tel"
+                  value={newTeacher.phone}
+                  onChange={(e) => setNewTeacher({ ...newTeacher, phone: e.target.value })}
+                  placeholder="Phone (+254 7...)"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                />
+                <input
+                  type="text"
+                  value={newTeacher.department}
+                  onChange={(e) => setNewTeacher({ ...newTeacher, department: e.target.value })}
+                  placeholder="Department"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                 />
                 <button
                   type="button"
-                  disabled={!canMutateTenant}
                   onClick={() => {
-                    if (newRoom.trim()) handleAddResource({ addRoom: newRoom });
+                    if (newTeacher.name.trim()) handleAddResource({ addTeacher: newTeacher });
                   }}
-                  className="shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
-                  + Room
+                  + Add Faculty
                 </button>
               </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={newSubject}
-                  onChange={(e) => setNewSubject(e.target.value)}
-                  placeholder="New subject (e.g. Economics)"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                />
-                <button
-                  type="button"
-                  disabled={!canMutateTenant}
-                  onClick={() => {
-                    if (newSubject.trim()) handleAddResource({ addSubject: newSubject });
-                  }}
-                  className="shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                >
-                  + Subject
-                </button>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newRoom}
+                    onChange={(e) => setNewRoom(e.target.value)}
+                    placeholder="New room (e.g. Lab D4)"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (newRoom.trim()) handleAddResource({ addRoom: newRoom });
+                    }}
+                    className="shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    + Room
+                  </button>
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newSubject}
+                    onChange={(e) => setNewSubject(e.target.value)}
+                    placeholder="New subject (e.g. Economics)"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (newSubject.trim()) handleAddResource({ addSubject: newSubject });
+                    }}
+                    className="shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    + Subject
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </form>
 
         {/* School Staff Accounts & Granular Access Rights */}

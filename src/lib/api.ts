@@ -2625,6 +2625,13 @@ export const saasApi = {
     return apiRequest<GroupDirectorAnalyticsPayload>(`/api/group-director/analytics${query}`);
   },
 
+  getGroupDirectorSchoolWorkspace(tenantId: string, groupId?: string) {
+    const query = groupId ? `?groupId=${encodeURIComponent(groupId)}` : '';
+    return apiRequest<TenantWorkspaceData>(
+      `/api/group-director/schools/${encodeURIComponent(tenantId)}/workspace${query}`
+    );
+  },
+
   // Teacher Academics: Schemes of Work, Lesson Plans, Reviews, Visibility & Deadlines
   saveSchemeOfWork(
     tenantId: string,

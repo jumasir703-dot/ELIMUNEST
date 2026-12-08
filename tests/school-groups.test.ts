@@ -217,18 +217,76 @@ describe('School Groups Layer, Group Directors & Strict Multi-Tenant Isolation',
     expect(returnedIds).toContain('tenant-oakridge');
     expect(returnedIds).toContain('tenant-westfield');
     expect(returnedIds).not.toContain('tenant-stjude');
+
+    // Consolidated per-grade exam analytics, expense categories & attendance trend
     expect(analyticsRes.body.consolidated.schoolCount).toBe(2);
     expect(analyticsRes.body.consolidated.totalActiveLearners).toBeGreaterThan(0);
     expect(analyticsRes.body.consolidated.totalBilled).toBeGreaterThanOrEqual(0);
-    expect(analyticsRes.body.schools[0].attendance).toHaveProperty('studentAttendanceRatePct');
-    expect(analyticsRes.body.schools[0].performance).toHaveProperty('meanScorePct');
-    expect(analyticsRes.body.schools[0].finance).toHaveProperty('collectionRatePct');
+    expect(Array.isArray(analyticsRes.body.consolidated.gradeMeans)).toBe(true);
+    expect(analyticsRes.body.consolidated.gradeMeans.length).toBeGreaterThan(0);
+    expect(analyticsRes.body.consolidated.gradeMeans[0]).toHaveProperty('grade');
+    expect(analyticsRes.body.consolidated.gradeMeans[0]).toHaveProperty('meanPct');
+    expect(analyticsRes.body.consolidated.gradeMeans[0]).toHaveProperty('masteryDistribution');
+    expect(Array.isArray(analyticsRes.body.consolidated.expenseByCategory)).toBe(true);
+    expect(Array.isArray(analyticsRes.body.consolidated.attendanceTrend)).toBe(true);
 
-    // Cross-group access is strictly forbidden
+    // Individual school analytics + read-only datasets
+    const firstSchool = analyticsRes.body.schools[0];
+    expect(firstSchool.attendance).toHaveProperty('studentAttendanceRatePct');
+    expect(Array.isArray(firstSchool.attendance.dailyTrend)).toBe(true);
+    expect(firstSchool.performance).toHaveProperty('meanScorePct');
+    expect(Array.isArray(firstSchool.performance.gradeMeans)).toBe(true);
+    expect(firstSchool.finance).toHaveProperty('collectionRatePct');
+    expect(firstSchool.finance).toHaveProperty('invoiceStatusCounts');
+    expect(Array.isArray(firstSchool.finance.expenseByCategory)).toBe(true);
+    expect(firstSchool.readOnlyRecords).toBeDefined();
+    expect(firstSchool.readOnlyRecords.students.length).toBeGreaterThan(0);
+    expect(firstSchool.readOnlyRecords.teachers.length).toBeGreaterThan(0);
+    expect(Array.isArray(firstSchool.readOnlyRecords.nonTeachingStaff)).toBe(true);
+    expect(Array.isArray(firstSchool.readOnlyRecords.admissions)).toBe(true);
+    expect(Array.isArray(firstSchool.readOnlyRecords.examCycles)).toBe(true);
+    expect(Array.isArray(firstSchool.readOnlyRecords.feeStructures)).toBe(true);
+    expect(Array.isArray(firstSchool.readOnlyRecords.invoices)).toBe(true);
+    expect(Array.isArray(firstSchool.readOnlyRecords.expenses)).toBe(true);
+    expect(Array.isArray(firstSchool.readOnlyRecords.timetableSlots)).toBe(true);
+    expect(Array.isArray(firstSchool.readOnlyRecords.announcements)).toBe(true);
+    expect(firstSchool.readOnlyRecords.students[0]).not.toHaveProperty('passwordHash');
+
+    // Director can fetch full read-only school workspace for an assigned active campus (isolated single tenant)
+    const dirSchoolWs = await request(app)
+      .get(`/api/group-director/schools/tenant-oakridge/workspace?groupId=${grpAId}`)
+      .set('Authorization', `Bearer ${dirToken}`);
+    expect(dirSchoolWs.status).toBe(200);
+    expect(dirSchoolWs.body.tenant.id).toBe('tenant-oakridge');
+    expect(Array.isArray(dirSchoolWs.body.tenants)).toBe(true);
+    expect(dirSchoolWs.body.tenants).toHaveLength(1);
+    expect(dirSchoolWs.body.tenants[0].id).toBe('tenant-oakridge');
+    if (dirSchoolWs.body.tenant.mpesaConfig) {
+      expect(dirSchoolWs.body.tenant.mpesaConfig).not.toHaveProperty('callbackUrl');
+      expect(dirSchoolWs.body.tenant.mpesaConfig).not.toHaveProperty('updatedBy');
+    }
+    expect(Array.isArray(dirSchoolWs.body.students)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.timetable)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.attendance)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.staffAttendance)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.teacherLessonAttendance)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.examCycles)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.invoices)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.expenses)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.schemesOfWork)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.announcements)).toBe(true);
+    expect(Array.isArray(dirSchoolWs.body.financeAuditLogs)).toBe(true);
+
+    // Cross-group and unassigned school access is strictly forbidden
     const forbiddenGroupB = await request(app)
       .get(`/api/group-director/analytics?groupId=${grpBId}`)
       .set('Authorization', `Bearer ${dirToken}`);
     expect(forbiddenGroupB.status).toBe(403);
+
+    const forbiddenCrossSchool = await request(app)
+      .get(`/api/group-director/schools/tenant-hillcrest/workspace?groupId=${grpAId}`)
+      .set('Authorization', `Bearer ${dirToken}`);
+    expect(forbiddenCrossSchool.status).toBe(403);
 
     // Strict isolation: Group Director cannot enter /dev, /api/workspace, or mutate any school data
     const devBlocked = await request(app)
@@ -278,6 +336,12 @@ describe('School Groups Layer, Group Directors & Strict Multi-Tenant Isolation',
     expect(suspendedAnalytics.status).toBe(403);
     expect(suspendedAnalytics.body.code).toBe('GROUP_SUSPENDED');
 
+    const suspendedSchoolWs = await request(app)
+      .get(`/api/group-director/schools/tenant-oakridge/workspace?groupId=${grpAId}`)
+      .set('Authorization', `Bearer ${dirToken}`);
+    expect(suspendedSchoolWs.status).toBe(403);
+    expect(suspendedSchoolWs.body.code).toBe('GROUP_SUSPENDED');
+
     // Oakridge Admin continues operating independently & cannot call group-director or dev routes
     const oakAdminLogin = await request(app)
       .post('/api/auth/login')
@@ -294,6 +358,11 @@ describe('School Groups Layer, Group Directors & Strict Multi-Tenant Isolation',
       .get('/api/group-director/analytics')
       .set('Authorization', `Bearer ${oakToken}`);
     expect(oakGroupBlocked.status).toBe(403);
+
+    const oakSchoolWsBlocked = await request(app)
+      .get('/api/group-director/schools/tenant-oakridge/workspace')
+      .set('Authorization', `Bearer ${oakToken}`);
+    expect(oakSchoolWsBlocked.status).toBe(403);
 
     const oakDevGroupsBlocked = await request(app)
       .get('/api/dev/groups')

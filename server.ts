@@ -1228,6 +1228,28 @@ app.get(
   }
 );
 
+app.get(
+  '/api/group-director/schools/:tenantId/workspace',
+  requireGroupDirectorAuth(),
+  (req: AuthenticatedRequest, res, next) => {
+    try {
+      const tenantId = String(req.params.tenantId || '').trim();
+      const groupId =
+        typeof req.query.groupId === 'string' && req.query.groupId.trim()
+          ? req.query.groupId.trim()
+          : undefined;
+      const workspace = store.getGroupDirectorSchoolWorkspace(
+        req.authUser!.id,
+        tenantId,
+        groupId
+      );
+      res.json(workspace);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 // Admin Auth & Service Layer Endpoints (live-user checked via unified session token)
 const adminGuard = requireAdminAuth(
   ['Developer', 'Super Admin', 'Admin'],

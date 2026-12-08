@@ -265,6 +265,7 @@ export function FeesModule({
   }
 
   function openReminderModalForInvoice(inv?: FeeInvoice) {
+    if (!canManageFees) return;
     const target = inv || openInvoices[0];
     if (!target) {
       onNotify('All student invoices are currently settled — no fee balances to remind.', 'success');
@@ -285,6 +286,7 @@ export function FeesModule({
     guardianPhone: string;
     messagePreview: string;
   }) {
+    if (!canManageFees) return;
     const { invoice, guardianName, guardianPhone, messagePreview } = params;
     try {
       await saasApi.logWhatsAppDispatch(tenant.id, {
@@ -3690,7 +3692,7 @@ export function FeesModule({
         <div className="print-modal-root fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
           <div className="print-modal-sheet max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
             <div className="mb-3 flex flex-wrap items-center justify-end gap-2 no-print">
-              {receiptInvoice.balance > 0 && (
+              {canManageFees && receiptInvoice.balance > 0 && (
                 <button
                   type="button"
                   onClick={() => {

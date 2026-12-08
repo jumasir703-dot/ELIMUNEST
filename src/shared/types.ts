@@ -1549,6 +1549,146 @@ export interface DevSchoolGroupsOverview {
   auditLogs: GroupAuditEntry[];
 }
 
+export interface GradeExamAnalyticsRow {
+  grade: string;
+  meanPct: number;
+  entries: number;
+  masteryDistribution: {
+    EE: number;
+    ME: number;
+    AE: number;
+    BE: number;
+  };
+}
+
+export interface ExpenseCategorySummaryRow {
+  category: string;
+  amount: number;
+  count: number;
+}
+
+export interface GroupReadOnlyStudentRow {
+  id: string;
+  studentCode: string;
+  upi: string;
+  fullName: string;
+  grade: string;
+  section: string;
+  gender: 'Female' | 'Male' | 'Non-binary';
+  status: StudentStatus;
+  guardianName: string;
+  guardianPhone: string;
+  enrolledAt: string;
+}
+
+export interface GroupReadOnlyTeacherRow {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  department: string;
+  subjects: string[];
+}
+
+export interface GroupReadOnlyNonTeachingRow {
+  id: string;
+  name: string;
+  role: string;
+  department: string;
+  phone: string;
+  email: string;
+}
+
+export interface GroupReadOnlyAdmissionRow {
+  id: string;
+  applicationCode: string;
+  studentName: string;
+  targetGrade: string;
+  assignedSection: string;
+  stage: AdmissionStage;
+  guardianName: string;
+  submittedAt: string;
+}
+
+export interface GroupReadOnlyExamCycleRow {
+  id: string;
+  title: string;
+  term: string;
+  startDate: string;
+  endDate: string;
+  status: ExamCycle['status'];
+  resultsCount: number;
+  meanScorePct: number;
+}
+
+export interface GroupReadOnlyInvoiceRow {
+  id: string;
+  invoiceNumber: string;
+  studentId: string;
+  studentName: string;
+  studentCode: string;
+  grade: string;
+  term: string;
+  totalAmount: number;
+  paidAmount: number;
+  balance: number;
+  waiverTotal: number;
+  creditNotesTotal: number;
+  status: InvoiceStatus;
+  dueDate: string;
+}
+
+export interface GroupReadOnlyExpenseRow {
+  id: string;
+  voucherNumber: string;
+  title: string;
+  category: ExpenseCategory;
+  vendor: string;
+  amount: number;
+  paymentMethod: PaymentMethod;
+  reference: string;
+  expenseDate: string;
+  status: ExpenseStatus;
+  recordedBy: string;
+  voided?: boolean;
+}
+
+export interface GroupReadOnlyTimetableRow {
+  id: string;
+  day: DayOfWeek;
+  period: number;
+  startTime: string;
+  endTime: string;
+  grade: string;
+  section: string;
+  subject: string;
+  teacherName: string;
+  room: string;
+}
+
+export interface GroupReadOnlyAnnouncementRow {
+  id: string;
+  title: string;
+  body: string;
+  audience: Announcement['audience'];
+  priority: Announcement['priority'];
+  authorName: string;
+  createdAt: string;
+}
+
+export interface GroupReadOnlySchoolRecords {
+  students: GroupReadOnlyStudentRow[];
+  teachers: GroupReadOnlyTeacherRow[];
+  nonTeachingStaff: GroupReadOnlyNonTeachingRow[];
+  admissions: GroupReadOnlyAdmissionRow[];
+  examCycles: GroupReadOnlyExamCycleRow[];
+  feeStructures: FeeStructure[];
+  invoices: GroupReadOnlyInvoiceRow[];
+  expenses: GroupReadOnlyExpenseRow[];
+  timetableSlots: GroupReadOnlyTimetableRow[];
+  announcements: GroupReadOnlyAnnouncementRow[];
+}
+
 export interface GroupSchoolAnalyticsRow {
   tenantId: string;
   name: string;
@@ -1587,6 +1727,7 @@ export interface GroupSchoolAnalyticsRow {
     staffLate: number;
     staffAbsent: number;
     staffAttendanceRatePct: number;
+    dailyTrend: Array<{ date: string; ratePct: number; present: number; total: number }>;
   };
   performance: {
     examCyclesCount: number;
@@ -1600,7 +1741,7 @@ export interface GroupSchoolAnalyticsRow {
       BE: number;
     };
     subjectMeans: Array<{ subject: string; meanPct: number; entries: number }>;
-    gradeMeans: Array<{ grade: string; meanPct: number; entries: number }>;
+    gradeMeans: GradeExamAnalyticsRow[];
   };
   finance: {
     totalBilled: number;
@@ -1611,7 +1752,18 @@ export interface GroupSchoolAnalyticsRow {
     creditNotesTotal: number;
     expensesTotal: number;
     netPosition: number;
+    paidInvoicesAmount: number;
+    pendingInvoicesAmount: number;
+    overdueInvoicesAmount: number;
+    invoiceStatusCounts: {
+      paid: number;
+      partial: number;
+      pending: number;
+      overdue: number;
+    };
+    expenseByCategory: ExpenseCategorySummaryRow[];
   };
+  readOnlyRecords: GroupReadOnlySchoolRecords;
 }
 
 export interface GroupConsolidatedAnalytics {
@@ -1631,6 +1783,7 @@ export interface GroupConsolidatedAnalytics {
   studentAttendanceRatePct: number;
   staffTotalRecords: number;
   staffAttendanceRatePct: number;
+  attendanceTrend: Array<{ date: string; ratePct: number; present: number; total: number }>;
   totalExamCycles: number;
   publishedExamCycles: number;
   totalExamResults: number;
@@ -1642,6 +1795,7 @@ export interface GroupConsolidatedAnalytics {
     BE: number;
   };
   topSubjects: Array<{ subject: string; meanPct: number; entries: number }>;
+  gradeMeans: GradeExamAnalyticsRow[];
   primaryCurrency: CurrencyCode;
   totalBilled: number;
   totalCollected: number;
@@ -1651,6 +1805,7 @@ export interface GroupConsolidatedAnalytics {
   totalCreditNotes: number;
   totalExpenses: number;
   netPosition: number;
+  expenseByCategory: ExpenseCategorySummaryRow[];
 }
 
 export interface GroupDirectorGroupDescriptor {

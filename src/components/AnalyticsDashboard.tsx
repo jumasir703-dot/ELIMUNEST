@@ -1,7 +1,14 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { formatCurrency, formatDateShort } from '../lib/format';
-import type { TenantWorkspaceData, UserRole } from '../shared/types';
+import { KENYAN_CBC_GRADES, type TenantWorkspaceData, type UserRole } from '../shared/types';
+import {
+  AnalyticsChart,
+  ChartTypeSwitcher,
+  VIBRANT_CHART_PALETTE,
+  type AnalyticsChartDatum,
+  type ChartMode,
+} from './AnalyticsChart';
 
 interface AnalyticsDashboardProps {
   workspace: TenantWorkspaceData;
@@ -15,7 +22,19 @@ export function AnalyticsDashboard({
   onNavigate,
 }: AnalyticsDashboardProps) {
   const [attendanceFilterGrade, setAttendanceFilterGrade] = useState<string>('All');
-  const [hoveredBarIdx, setHoveredBarIdx] = useState<number | null>(null);
+  const [globalChartMode, setGlobalChartMode] = useState<ChartMode>('bar');
+  const [attChartMode, setAttChartMode] = useState<ChartMode>('bar');
+  const [subjectChartMode, setSubjectChartMode] = useState<ChartMode>('bar');
+  const [gradeChartMode, setGradeChartMode] = useState<ChartMode>('line');
+  const [feeChartMode, setFeeChartMode] = useState<ChartMode>('pie');
+
+  const handleGlobalModeChange = (mode: ChartMode) => {
+    setGlobalChartMode(mode);
+    setAttChartMode(mode);
+    setSubjectChartMode(mode);
+    setGradeChartMode(mode);
+    setFeeChartMode(mode);
+  };
 
   const isStudentRole = currentRole === 'Student';
   const { tenant, students, admissions, attendance, examResults, invoices, timetable, announcements } =
@@ -69,7 +88,7 @@ export function AnalyticsDashboard({
 
     const sorted = Array.from(byDate.entries())
       .sort(([a], [b]) => a.localeCompare(b))
-      .slice(-7)
+      .slice(-8)
       .map(([date, counts]) => ({
         date,
         label: date.slice(5),
@@ -94,8 +113,10 @@ export function AnalyticsDashboard({
   const subjectAverages = useMemo(() => {
     const map = new Map<string, { sum: number; count: number }>();
     examResults.forEach((res) => {
+      const max = res.maxScore > 0 ? res.maxScore : 100;
+      const pct = Math.max(0, Math.min(100, (res.score / max) * 100));
       const cur = map.get(res.subject) || { sum: 0, count: 0 };
-      cur.sum += res.score;
+      cur.sum += pct;
       cur.count += 1;
       map.set(res.subject, cur);
     });
@@ -106,7 +127,35 @@ export function AnalyticsDashboard({
         count: val.count,
       }))
       .sort((a, b) => b.avg - a.avg)
-      .slice(0, 6);
+      .slice(0, 8);
+  }, [examResults]);
+
+  // Exam performance per grade
+  const gradeAverages = useMemo(() => {
+    const cbcOrder = new Map<string, number>(KENYAN_CBC_GRADES.map((g, i) => [String(g), i]));
+    const map = new Map<string, { sum: number; count: number }>();
+    examResults.forEach((res) => {
+      const max = res.maxScore > 0 ? res.maxScore : 100;
+      const pct = Math.max(0, Math.min(100, (res.score / max) * 100));
+      const cur = map.get(res.grade) || { sum: 0, count: 0 };
+      cur.sum += pct;
+      cur.count += 1;
+      map.set(res.grade, cur);
+    });
+    return Array.from(map.entries())
+      .map(([grade, val]) => ({
+        grade,
+        avg: Math.round((val.sum / val.count) * 10) / 10,
+        count: val.count,
+      }))
+      .sort((a, b) => {
+        const ia = cbcOrder.get(a.grade);
+        const ib = cbcOrder.get(b.grade);
+        if (ia !== undefined && ib !== undefined) return ia - ib;
+        if (ia !== undefined) return -1;
+        if (ib !== undefined) return 1;
+        return a.grade.localeCompare(b.grade);
+      });
   }, [examResults]);
 
   // Fee status distribution
@@ -119,6 +168,75 @@ export function AnalyticsDashboard({
       .reduce((a, b) => a + b.balance, 0);
     return { paid, partial, overdue, pending };
   }, [invoices]);
+
+  const attendanceChartData: AnalyticsChartDatum[] = useMemo(
+    () =>
+      attendanceTrend.map((point, idx) => ({
+        id: point.date,
+        label: point.date,
+        shortLabel: point.label,
+        value: point.rate,
+        secondaryLabel: `${point.present}/${point.total} learners`,
+        color: VIBRANT_CHART_PALETTE[idx % VIBRANT_CHART_PALETTE.length],
+      })),
+    [attendanceTrend]
+  );
+
+  const subjectChartData: AnalyticsChartDatum[] = useMemo(
+    () =>
+      subjectAverages.map((item, idx) => ({
+        id: item.subject,
+        label: item.subject,
+        shortLabel: item.subject.length > 10 ? `${item.subject.slice(0, 9)}…` : item.subject,
+        value: item.avg,
+        secondaryLabel: `${item.count} marks`,
+        color: VIBRANT_CHART_PALETTE[(idx + 1) % VIBRANT_CHART_PALETTE.length],
+      })),
+    [subjectAverages]
+  );
+
+  const gradeChartData: AnalyticsChartDatum[] = useMemo(
+    () =>
+      gradeAverages.map((item, idx) => ({
+        id: item.grade,
+        label: item.grade,
+        shortLabel: item.grade.replace('Grade ', 'G'),
+        value: item.avg,
+        secondaryLabel: `${item.count} assessments`,
+        color: VIBRANT_CHART_PALETTE[(idx + 3) % VIBRANT_CHART_PALETTE.length],
+      })),
+    [gradeAverages]
+  );
+
+  const feeChartData: AnalyticsChartDatum[] = useMemo(
+    () => [
+      {
+        id: 'settled',
+        label: 'Settled Fees',
+        shortLabel: 'Settled',
+        value: feeBreakdown.paid + feeBreakdown.partial,
+        secondaryLabel: 'Collected to date',
+        color: '#10B981',
+      },
+      {
+        id: 'pending',
+        label: 'Pending Balance',
+        shortLabel: 'Pending',
+        value: feeBreakdown.pending,
+        secondaryLabel: 'Current receivables',
+        color: '#F59E0B',
+      },
+      {
+        id: 'overdue',
+        label: 'Overdue Arrears',
+        shortLabel: 'Overdue',
+        value: feeBreakdown.overdue,
+        secondaryLabel: 'Past due invoices',
+        color: '#E11D48',
+      },
+    ],
+    [feeBreakdown]
+  );
 
   const actionQueue = useMemo(() => {
     const overdueInvoices = invoices.filter((i) => i.status === 'Overdue' || i.status === 'Pending');
@@ -134,7 +252,7 @@ export function AnalyticsDashboard({
   return (
     <div className="space-y-8">
       {/* Header Summary */}
-      <div className="flex flex-col gap-2 md:flex-row md:items-end md:justify-between">
+      <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             {isStudentRole ? 'Student Portal Overview' : 'Executive Analytics'}
@@ -145,7 +263,13 @@ export function AnalyticsDashboard({
               : `${tenant.name} · ${tenant.academicYear} · ${tenant.currentTerm} · ${tenant.curriculum}`}
           </p>
         </div>
-        <div className="flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
+          <ChartTypeSwitcher
+            mode={globalChartMode}
+            onChange={handleGlobalModeChange}
+            size="md"
+            label="All Charts"
+          />
           {isStudentRole ? (
             <span className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 font-medium text-blue-700 dark:border-blue-800/70 dark:bg-blue-950/40 dark:text-blue-300">
               Read-Only Student Portal
@@ -237,207 +361,122 @@ export function AnalyticsDashboard({
         </div>
       </div>
 
-      {/* Primary Charts Split */}
+      {/* Primary Charts Split (Bar / Pie / Line with Theme-Independent Vibrant Palette) */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Attendance Daily SVG Chart */}
         <section className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-7 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Daily Attendance Trajectory
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Presence percentage across recent roll-call dates
-              </p>
-            </div>
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
-              {['All', ...tenant.grades.slice(0, 3)].map((g) => (
-                <button
-                  key={g}
-                  onClick={() => setAttendanceFilterGrade(g)}
-                  className={`whitespace-nowrap shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                    attendanceFilterGrade === g
-                      ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-slate-100'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                  }`}
-                >
-                  {g}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="mt-6">
-            <div className="relative h-56 w-full">
-              <svg viewBox="0 0 560 190" className="h-full w-full overflow-visible" role="img" aria-label="Attendance bar chart">
-                {/* Horizontal grid lines */}
-                {[100, 75, 50, 25].map((tick) => {
-                  const y = 160 - (tick / 100) * 140;
-                  return (
-                    <g key={tick}>
-                      <line
-                        x1="36"
-                        y1={y}
-                        x2="548"
-                        y2={y}
-                        stroke="currentColor"
-                        className="text-slate-200 dark:text-slate-800"
-                        strokeDasharray="3 3"
-                      />
-                      <text
-                        x="28"
-                        y={y + 4}
-                        textAnchor="end"
-                        className="fill-slate-400 font-mono text-[10px] tabular-nums"
-                      >
-                        {tick}%
-                      </text>
-                    </g>
-                  );
-                })}
-
-                {attendanceTrend.map((point, idx) => {
-                  const colWidth = 480 / Math.max(attendanceTrend.length, 1);
-                  const barW = Math.min(44, colWidth * 0.52);
-                  const x = 48 + idx * colWidth + (colWidth - barW) / 2;
-                  const barH = Math.max(4, (point.rate / 100) * 140);
-                  const y = 160 - barH;
-                  const isHovered = hoveredBarIdx === idx;
-                  return (
-                    <g
-                      key={point.date}
-                      onMouseEnter={() => setHoveredBarIdx(idx)}
-                      onMouseLeave={() => setHoveredBarIdx(null)}
-                      className="cursor-pointer"
-                    >
-                      <rect
-                        x={x}
-                        y={y}
-                        width={barW}
-                        height={barH}
-                        rx={4}
-                        className={`transition-colors ${
-                          point.rate < 90
-                            ? 'fill-amber-500 dark:fill-amber-400'
-                            : isHovered
-                            ? 'fill-blue-700 dark:fill-blue-400'
-                            : 'fill-blue-600 dark:fill-blue-500'
-                        }`}
-                      />
-                      <text
-                        x={x + barW / 2}
-                        y={178}
-                        textAnchor="middle"
-                        className="fill-slate-500 font-mono text-[11px] tabular-nums dark:fill-slate-400"
-                      >
-                        {point.label}
-                      </text>
-                      {isHovered && (
-                        <g>
-                          <rect
-                            x={x + barW / 2 - 42}
-                            y={Math.max(0, y - 30)}
-                            width="84"
-                            height="24"
-                            rx="4"
-                            className="fill-slate-900 dark:fill-slate-100"
-                          />
-                          <text
-                            x={x + barW / 2}
-                            y={Math.max(15, y - 14)}
-                            textAnchor="middle"
-                            className="fill-white font-mono text-[11px] font-medium tabular-nums dark:fill-slate-900"
-                          >
-                            {point.rate}% ({point.present}/{point.total})
-                          </text>
-                        </g>
-                      )}
-                    </g>
-                  );
-                })}
-              </svg>
-            </div>
-          </div>
+          <AnalyticsChart
+            title="Daily Attendance Trajectory"
+            subtitle="Presence percentage across recent roll-call dates"
+            data={attendanceChartData}
+            mode={attChartMode}
+            onModeChange={setAttChartMode}
+            maxValue={100}
+            unitSuffix="%"
+            headerRight={
+              <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+                {['All', ...tenant.grades.slice(0, 3)].map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setAttendanceFilterGrade(g)}
+                    className={`whitespace-nowrap shrink-0 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                      attendanceFilterGrade === g
+                        ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-slate-100'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    {g}
+                  </button>
+                ))}
+              </div>
+            }
+          />
         </section>
 
-        {/* Subject Mastery & Financial Distribution */}
         <section className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Subject Assessment Averages
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Mean score across active examination records
-              </p>
-            </div>
-            <button
-              onClick={() => onNavigate('exams')}
-              className="whitespace-nowrap shrink-0 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
-            >
-              Open Gradebook
-            </button>
-          </div>
+          <AnalyticsChart
+            title="Subject Assessment Averages"
+            subtitle="Mean score across active examination records"
+            data={subjectChartData}
+            mode={subjectChartMode}
+            onModeChange={setSubjectChartMode}
+            maxValue={100}
+            unitSuffix="%"
+            emptyMessage="No exam marks recorded yet for this tenant."
+            headerRight={
+              <button
+                type="button"
+                onClick={() => onNavigate('exams')}
+                className="whitespace-nowrap shrink-0 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+              >
+                Open Gradebook
+              </button>
+            }
+          />
+        </section>
+      </div>
 
-          <div className="mt-5 space-y-4">
-            {subjectAverages.length === 0 ? (
-              <p className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                No exam marks recorded yet for this tenant.
-              </p>
-            ) : (
-              subjectAverages.map((item) => (
-                <div key={item.subject} className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-slate-700 dark:text-slate-200">{item.subject}</span>
-                    <span className="font-mono text-slate-600 tabular-nums dark:text-slate-400">
-                      {item.avg}% · {item.count} marks
-                    </span>
-                  </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                    <div
-                      className="h-full rounded-full bg-blue-600 dark:bg-blue-500"
-                      style={{ width: `${Math.min(100, item.avg)}%` }}
-                    />
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+      {/* Secondary Charts Split: Exam Performance Per Grade + Tuition Fee Health */}
+      <div className={`grid grid-cols-1 gap-6 ${isStudentRole ? '' : 'lg:grid-cols-12'}`}>
+        <section
+          className={`rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 ${
+            isStudentRole ? '' : 'lg:col-span-7'
+          }`}
+        >
+          <AnalyticsChart
+            title="Exam Performance Per Grade"
+            subtitle="Grade-level mean score breakdown across recorded exams"
+            data={gradeChartData}
+            mode={gradeChartMode}
+            onModeChange={setGradeChartMode}
+            maxValue={100}
+            unitSuffix="%"
+            emptyMessage="No grade-level exam scores recorded yet."
+          />
+        </section>
 
-          {!isStudentRole && (
-            <div className="mt-7 border-t border-slate-100 pt-5 dark:border-slate-800">
-              <div className="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300">
-                <span>Tuition Ledger Health</span>
+        {!isStudentRole && (
+          <section className="rounded-xl border border-slate-200 bg-white p-6 lg:col-span-5 dark:border-slate-800 dark:bg-slate-900">
+            <AnalyticsChart
+              title="Tuition Fee Ledger Health"
+              subtitle="Settled collections vs pending and overdue receivables"
+              data={feeChartData}
+              mode={feeChartMode}
+              onModeChange={setFeeChartMode}
+              valueFormatter={(v) => formatCurrency(v, tenant.currency)}
+              showLegend={false}
+              headerRight={
                 <button
+                  type="button"
                   onClick={() => onNavigate('fees')}
-                  className="text-blue-600 hover:underline dark:text-blue-400"
+                  className="whitespace-nowrap shrink-0 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
                 >
                   View Ledger
                 </button>
+              }
+            />
+            <div className="mt-4 grid grid-cols-3 gap-3 border-t border-slate-100 pt-4 text-xs dark:border-slate-800">
+              <div>
+                <p className="text-slate-500 dark:text-slate-400">Settled</p>
+                <p className="mt-0.5 font-mono font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
+                  {formatCurrency(feeBreakdown.paid + feeBreakdown.partial, tenant.currency)}
+                </p>
               </div>
-              <div className="mt-3 grid grid-cols-3 gap-3 text-xs">
-                <div>
-                  <p className="text-slate-500 dark:text-slate-400">Settled</p>
-                  <p className="mt-0.5 font-mono font-semibold text-emerald-700 tabular-nums dark:text-emerald-400">
-                    {formatCurrency(feeBreakdown.paid + feeBreakdown.partial, tenant.currency)}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-slate-500 dark:text-slate-400">Pending</p>
-                  <p className="mt-0.5 font-mono font-semibold text-amber-700 tabular-nums dark:text-amber-400">
-                    {formatCurrency(feeBreakdown.pending, tenant.currency)}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-slate-500 dark:text-slate-400">Overdue</p>
-                  <p className="mt-0.5 font-mono font-semibold text-red-700 tabular-nums dark:text-red-400">
-                    {formatCurrency(feeBreakdown.overdue, tenant.currency)}
-                  </p>
-                </div>
+              <div>
+                <p className="text-slate-500 dark:text-slate-400">Pending</p>
+                <p className="mt-0.5 font-mono font-semibold text-amber-700 tabular-nums dark:text-amber-400">
+                  {formatCurrency(feeBreakdown.pending, tenant.currency)}
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-500 dark:text-slate-400">Overdue</p>
+                <p className="mt-0.5 font-mono font-semibold text-red-700 tabular-nums dark:text-red-400">
+                  {formatCurrency(feeBreakdown.overdue, tenant.currency)}
+                </p>
               </div>
             </div>
-          )}
-        </section>
+          </section>
+        )}
       </div>
 
       {/* Operational Queues (Whitespace + Hairline Dividers, Zero Nested Cards) */}

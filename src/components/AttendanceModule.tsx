@@ -132,7 +132,10 @@ export function AttendanceModule({
 
   const isAdmin = !readOnly && (currentRole === 'Admin' || currentRole === 'Super Admin' || currentRole === 'Developer');
   const isTeacherRole = !readOnly && currentRole === 'Teacher';
+  const isGroupDirectorReadOnly = Boolean(readOnly) && currentRole === 'Group Director';
+  const canInspectAllAttendance = isAdmin || isGroupDirectorReadOnly;
   const canUseTeacherLessonAttendance = isAdmin || isTeacherRole;
+  const canViewTeacherLessonAttendance = canUseTeacherLessonAttendance || isGroupDirectorReadOnly;
   const isReadOnlyViewer = Boolean(readOnly) || currentRole === 'Parent' || currentRole === 'Student';
 
   const defaultGrade = tenant.grades.includes('Grade 9')
@@ -235,20 +238,20 @@ export function AttendanceModule({
   const [tChitSaving, setTChitSaving] = useState(false);
   const [selectedTeacherChitId, setSelectedTeacherChitId] = useState<string>('');
 
-  // Enforce Admin-only viewership for Teaching and Non-Teaching Staff attendance, while allowing Teachers Student + Lesson Attendance
+  // Enforce Admin/Group-Director viewership for Teaching and Non-Teaching Staff attendance, while allowing Teachers Student + Lesson Attendance
   useEffect(() => {
-    if (!isAdmin) {
-      if (!canUseTeacherLessonAttendance && rollCallTarget !== 'student') {
+    if (!canInspectAllAttendance) {
+      if (!canViewTeacherLessonAttendance && rollCallTarget !== 'student') {
         setRollCallTarget('student');
       } else if (
-        canUseTeacherLessonAttendance &&
+        canViewTeacherLessonAttendance &&
         rollCallTarget !== 'student' &&
         rollCallTarget !== 'teacher-lesson'
       ) {
         setRollCallTarget('student');
       }
     }
-  }, [isAdmin, canUseTeacherLessonAttendance, rollCallTarget]);
+  }, [canInspectAllAttendance, canViewTeacherLessonAttendance, rollCallTarget]);
 
   // Keep selected teacher valid when tenant switches
   useEffect(() => {
@@ -267,12 +270,12 @@ export function AttendanceModule({
       setRollCallTarget('student');
     } else if (
       (sec === 'teacher-lesson' || sec === 'teacher-leave-chits') &&
-      canUseTeacherLessonAttendance
+      canViewTeacherLessonAttendance
     ) {
       setRollCallTarget('teacher-lesson');
-    } else if (sec === 'teaching' && isAdmin) {
+    } else if (sec === 'teaching' && canInspectAllAttendance) {
       setRollCallTarget('teaching');
-    } else if (sec === 'non-teaching' && isAdmin) {
+    } else if (sec === 'non-teaching' && canInspectAllAttendance) {
       setRollCallTarget('non-teaching');
     }
 
@@ -313,8 +316,8 @@ export function AttendanceModule({
     }
   }, [
     navigationTarget,
-    canUseTeacherLessonAttendance,
-    isAdmin,
+    canViewTeacherLessonAttendance,
+    canInspectAllAttendance,
     tenant,
     workspace.teacherLeaveOutChits,
   ]);
@@ -439,7 +442,7 @@ export function AttendanceModule({
     isTeacherRole && selectedTeacher ? selectedTeacher.id : tChitTeacherId;
 
   const visibleTeacherLeaveChits = useMemo(() => {
-    if (isAdmin) return teacherLeaveOutChits;
+    if (canInspectAllAttendance) return teacherLeaveOutChits;
     if (isTeacherRole && selectedTeacher) {
       return teacherLeaveOutChits.filter(
         (c) =>
@@ -448,7 +451,7 @@ export function AttendanceModule({
       );
     }
     return [];
-  }, [teacherLeaveOutChits, isAdmin, isTeacherRole, selectedTeacher]);
+  }, [teacherLeaveOutChits, canInspectAllAttendance, isTeacherRole, selectedTeacher]);
 
   useEffect(() => {
     if (visibleTeacherLeaveChits.length === 0) {
@@ -554,7 +557,7 @@ export function AttendanceModule({
   }, [cohortStudents, draft, activeChitByStudent]);
 
   const studentSummary = useMemo(() => {
-    const scoped = isAdmin
+    const scoped = canInspectAllAttendance
       ? students
       : isTeacherRole && selectedTeacher
       ? students.filter((stu) =>
@@ -584,7 +587,7 @@ export function AttendanceModule({
     students,
     attendance,
     activeChitByStudent,
-    isAdmin,
+    canInspectAllAttendance,
     isTeacherRole,
     selectedTeacher,
     timetable,
@@ -1881,11 +1884,11 @@ export function AttendanceModule({
   }
 
   const summaryTabLabel =
-    canUseTeacherLessonAttendance && rollCallTarget === 'teacher-lesson'
+    canViewTeacherLessonAttendance && rollCallTarget === 'teacher-lesson'
       ? 'Lesson Delivery Rates'
-      : isAdmin && rollCallTarget === 'teaching'
+      : canInspectAllAttendance && rollCallTarget === 'teaching'
       ? 'Teaching Staff Rates'
-      : isAdmin && rollCallTarget === 'non-teaching'
+      : canInspectAllAttendance && rollCallTarget === 'non-teaching'
       ? 'Non-Teaching Staff Rates'
       : 'Student Attendance Rates';
 
@@ -1897,7 +1900,9 @@ export function AttendanceModule({
             Attendance Tracking
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            {isAdmin
+            {isGroupDirectorReadOnly
+              ? 'Read-only overview across Student Attendance, Leave Out Chits, Teacher Lesson Delivery, Teaching Staff, and Support Staff roll calls.'
+              : isAdmin
               ? 'Student register marking, Teacher Lesson Attendance (with delegation mandates & recovery logs), plus Teaching and Non-Teaching Staff roll calls.'
               : isTeacherRole
               ? 'Student register marking and Teacher Lesson Attendance (attended, delegated mandate, or recovered lessons) for your assigned cohorts.'
@@ -1906,7 +1911,7 @@ export function AttendanceModule({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {canUseTeacherLessonAttendance ? (
+          {canViewTeacherLessonAttendance ? (
             <select
               aria-label="Select roll call type"
               value={rollCallTarget}
@@ -1915,8 +1920,8 @@ export function AttendanceModule({
             >
               <option value="student">Student Roll Call</option>
               <option value="teacher-lesson">Teacher Lesson Attendance</option>
-              {isAdmin && <option value="teaching">Teaching Staff Roll Call</option>}
-              {isAdmin && <option value="non-teaching">Non-Teaching Staff Roll Call</option>}
+              {canInspectAllAttendance && <option value="teaching">Teaching Staff Roll Call</option>}
+              {canInspectAllAttendance && <option value="non-teaching">Non-Teaching Staff Roll Call</option>}
             </select>
           ) : (
             <span className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
@@ -1933,7 +1938,11 @@ export function AttendanceModule({
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
-              {isReadOnlyViewer ? 'My Attendance Log' : 'Daily Roll Call'}
+              {isReadOnlyViewer
+                ? isGroupDirectorReadOnly
+                  ? 'Daily Attendance Log'
+                  : 'My Attendance Log'
+                : 'Daily Roll Call'}
             </button>
             <button
               onClick={() => setActiveTab('summary')}
@@ -2092,72 +2101,163 @@ export function AttendanceModule({
 
           {isReadOnlyViewer ? (
             <div className="space-y-4">
-              <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Attendance History ({attendance.length} record{attendance.length === 1 ? '' : 's'})
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Read-only attendance log for your account.
-                  </p>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-sm">
-                    <thead className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
-                      <tr>
-                        <th className="px-4 py-2.5">Date</th>
-                        <th className="px-4 py-2.5">Student</th>
-                        <th className="px-4 py-2.5">Class</th>
-                        <th className="px-4 py-2.5">Status</th>
-                        <th className="px-4 py-2.5">Remarks</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {attendance.length === 0 ? (
-                        <tr>
-                          <td colSpan={5} className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                            No roll-call records logged yet.
-                          </td>
-                        </tr>
-                      ) : (
-                        attendance
-                          .slice()
-                          .sort((a, b) => b.date.localeCompare(a.date))
-                          .slice(0, 40)
-                          .map((rec) => (
-                            <tr key={rec.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
-                              <td className="px-4 py-2.5 font-mono text-xs text-slate-700 tabular-nums dark:text-slate-300">
-                                {rec.date}
-                              </td>
-                              <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-slate-100">
-                                {rec.studentName}
-                              </td>
-                              <td className="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-400">
-                                {rec.grade} · {rec.section}
-                              </td>
-                              <td className="px-4 py-2.5 text-xs font-semibold">
-                                <span
-                                  className={
-                                    rec.status === 'Present'
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : rec.status === 'Absent'
-                                      ? 'text-red-700 dark:text-red-400'
-                                      : 'text-amber-700 dark:text-amber-400'
-                                  }
-                                >
-                                  {rec.status}
-                                </span>
-                              </td>
-                              <td className="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">
-                                {rec.remarks || '—'}
+              {(() => {
+                const scopedReadOnlyAttendance = isGroupDirectorReadOnly
+                  ? attendance.filter((r) => r.grade === grade && r.section === section)
+                  : attendance;
+                const sortedReadOnly = scopedReadOnlyAttendance
+                  .slice()
+                  .sort((a, b) => b.date.localeCompare(a.date))
+                  .slice(0, isGroupDirectorReadOnly ? 100 : 40);
+                return (
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                    <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+                      <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        Attendance History ({scopedReadOnlyAttendance.length} record
+                        {scopedReadOnlyAttendance.length === 1 ? '' : 's'}
+                        {isGroupDirectorReadOnly ? ` · ${grade} Stream ${section}` : ''})
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {isGroupDirectorReadOnly
+                          ? 'Read-only student attendance log filtered by Grade & Stream. Switch to Student Attendance Rates for per-learner summaries.'
+                          : 'Read-only attendance log for your account.'}
+                      </p>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+                          <tr>
+                            <th className="px-4 py-2.5">Date</th>
+                            <th className="px-4 py-2.5">Student</th>
+                            <th className="px-4 py-2.5">Class</th>
+                            <th className="px-4 py-2.5">Status</th>
+                            <th className="px-4 py-2.5">Remarks</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {sortedReadOnly.length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={5}
+                                className="px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400"
+                              >
+                                No roll-call records logged yet
+                                {isGroupDirectorReadOnly ? ` for ${grade} Stream ${section}` : ''}.
                               </td>
                             </tr>
-                          ))
-                      )}
-                    </tbody>
-                  </table>
+                          ) : (
+                            sortedReadOnly.map((rec) => (
+                              <tr
+                                key={rec.id}
+                                className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30"
+                              >
+                                <td className="px-4 py-2.5 font-mono text-xs text-slate-700 tabular-nums dark:text-slate-300">
+                                  {rec.date}
+                                </td>
+                                <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-slate-100">
+                                  {rec.studentName}
+                                </td>
+                                <td className="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-400">
+                                  {rec.grade} · {rec.section}
+                                </td>
+                                <td className="px-4 py-2.5 text-xs font-semibold">
+                                  <span
+                                    className={
+                                      rec.status === 'Present'
+                                        ? 'text-emerald-700 dark:text-emerald-400'
+                                        : rec.status === 'Absent'
+                                        ? 'text-red-700 dark:text-red-400'
+                                        : 'text-amber-700 dark:text-amber-400'
+                                    }
+                                  >
+                                    {rec.status}
+                                  </span>
+                                </td>
+                                <td className="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">
+                                  {rec.remarks || '—'}
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {isGroupDirectorReadOnly && visibleLeaveOutChits.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                    <div className="flex items-center gap-2">
+                      <CalendarOff className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                      <div>
+                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          Student Leave Out Chits (Read-Only · {visibleLeaveOutChits.length})
+                        </h3>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          {visibleLeaveOutChits.filter((c) => isDateInLeaveChit(c, date)).length} active on {date}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="text-[11px] font-medium uppercase text-slate-500 dark:text-slate-400">
+                          <th className="py-1.5 pr-3">Student</th>
+                          <th className="py-1.5 pr-3">Class</th>
+                          <th className="py-1.5 pr-3">Leave Duration</th>
+                          <th className="py-1.5 pr-3">Reason</th>
+                          <th className="py-1.5">Status ({date})</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {visibleLeaveOutChits.map((chit) => {
+                          const activeToday = isDateInLeaveChit(chit, date);
+                          const lapsed = date > chit.endDate;
+                          return (
+                            <tr key={chit.id}>
+                              <td className="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">
+                                {chit.studentName}{' '}
+                                <span className="font-mono text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                                  ({chit.studentCode})
+                                </span>
+                              </td>
+                              <td className="py-2 pr-3 text-slate-600 dark:text-slate-400">
+                                {chit.grade} · {chit.section}
+                              </td>
+                              <td className="py-2 pr-3 font-mono text-slate-700 tabular-nums dark:text-slate-300">
+                                {chit.days}d ({chit.startDate} → {chit.endDate})
+                              </td>
+                              <td className="py-2 pr-3 text-slate-700 dark:text-slate-300">
+                                {chit.reason}
+                              </td>
+                              <td className="py-2">
+                                <span
+                                  className={`inline-block rounded border px-2 py-0.5 font-medium ${
+                                    activeToday
+                                      ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300'
+                                      : lapsed
+                                      ? 'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'
+                                      : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {activeToday
+                                    ? 'Active · Marked Absent'
+                                    : lapsed
+                                    ? 'Lapsed'
+                                    : `Starts ${chit.startDate}`}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           ) : !canViewAndMarkStudentRegister ? (
             <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-6 dark:border-amber-900/60 dark:bg-amber-950/20">
@@ -2665,7 +2765,7 @@ export function AttendanceModule({
             </>
           )}
         </>
-      ) : activeTab === 'rollcall' && canUseTeacherLessonAttendance && rollCallTarget === 'teacher-lesson' ? (
+      ) : activeTab === 'rollcall' && canViewTeacherLessonAttendance && rollCallTarget === 'teacher-lesson' ? (
         <>
           {/* Teacher Lesson Attendance Controls Bar */}
           <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800 dark:bg-slate-900">
@@ -2732,7 +2832,7 @@ export function AttendanceModule({
                 ))}
               </select>
 
-              {isAdmin && (
+              {canInspectAllAttendance && (
                 <select
                   aria-label="Filter lessons by teacher"
                   value={lessonTeacherFilter}
@@ -2768,38 +2868,40 @@ export function AttendanceModule({
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={isDateTermClosed}
-                onClick={() => setShowAddAdHocLesson((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                {showAddAdHocLesson ? 'Close Make-Up Form' : 'Log Make-Up / Ad-Hoc Lesson'}
-              </button>
-              <button
-                type="button"
-                onClick={markVisibleLessonsAttended}
-                disabled={visibleLessonDraftRows.length === 0 || isDateTermClosed}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <CheckCheck className="h-3.5 w-3.5" />
-                Mark Visible Attended
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveTeacherLessons}
-                disabled={saving || visibleLessonDraftRows.length === 0 || isDateTermClosed}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                <Save className="h-3.5 w-3.5" />
-                {saving ? 'Saving...' : 'Save Lesson Attendance'}
-              </button>
-            </div>
+            {!isReadOnlyViewer && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isDateTermClosed}
+                  onClick={() => setShowAddAdHocLesson((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {showAddAdHocLesson ? 'Close Make-Up Form' : 'Log Make-Up / Ad-Hoc Lesson'}
+                </button>
+                <button
+                  type="button"
+                  onClick={markVisibleLessonsAttended}
+                  disabled={visibleLessonDraftRows.length === 0 || isDateTermClosed}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  Mark Visible Attended
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveTeacherLessons}
+                  disabled={saving || visibleLessonDraftRows.length === 0 || isDateTermClosed}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {saving ? 'Saving...' : 'Save Lesson Attendance'}
+                </button>
+              </div>
+            )}
           </div>
 
-          {showAddAdHocLesson && (
+          {!isReadOnlyViewer && showAddAdHocLesson && (
             <form
               onSubmit={handleStageAdHocLesson}
               className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
@@ -3122,14 +3224,14 @@ export function AttendanceModule({
                           <td className="px-4 py-3 whitespace-nowrap">
                             <select
                               aria-label={`Lesson delivery status for ${row.grade} ${row.section} ${row.subject}`}
-                              disabled={isDateTermClosed}
+                              disabled={isReadOnlyViewer || isDateTermClosed}
                               value={row.status}
                               onChange={(e) =>
                                 updateLessonDraft(row.rowKey, {
                                   status: e.target.value as TeacherLessonAttendanceStatus,
                                 })
                               }
-                              className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold focus:outline-none ${
+                              className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold focus:outline-none disabled:opacity-80 ${
                                 row.status === 'Attended'
                                   ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
                                   : row.status === 'Delegated'
@@ -3156,7 +3258,7 @@ export function AttendanceModule({
                                   </label>
                                   <select
                                     aria-label={`Mandate teacher for ${row.subject} ${row.grade}`}
-                                    disabled={isDateTermClosed}
+                                    disabled={isReadOnlyViewer || isDateTermClosed}
                                     value={row.delegatedTeacherId}
                                     onChange={(e) =>
                                       updateLessonDraft(row.rowKey, {
@@ -3179,7 +3281,7 @@ export function AttendanceModule({
                                   </label>
                                   <input
                                     type="text"
-                                    disabled={isDateTermClosed}
+                                    disabled={isReadOnlyViewer || isDateTermClosed}
                                     value={row.delegationNotes}
                                     onChange={(e) =>
                                       updateLessonDraft(row.rowKey, {
@@ -3187,7 +3289,7 @@ export function AttendanceModule({
                                       })
                                     }
                                     placeholder="Handover instructions / task left..."
-                                    className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                                    className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 disabled:opacity-75 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                                   />
                                 </div>
                               </div>
@@ -3202,14 +3304,14 @@ export function AttendanceModule({
                                   <input
                                     type="date"
                                     aria-label={`Original missed date for ${row.subject}`}
-                                    disabled={isDateTermClosed}
+                                    disabled={isReadOnlyViewer || isDateTermClosed}
                                     value={row.originalMissedDate}
                                     onChange={(e) =>
                                       updateLessonDraft(row.rowKey, {
                                         originalMissedDate: e.target.value,
                                       })
                                     }
-                                    className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                                    className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-xs text-slate-900 disabled:opacity-75 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                                   />
                                 </div>
                                 <div>
@@ -3219,14 +3321,14 @@ export function AttendanceModule({
                                   <input
                                     type="date"
                                     aria-label={`Recovery date for ${row.subject}`}
-                                    disabled={isDateTermClosed}
+                                    disabled={isReadOnlyViewer || isDateTermClosed}
                                     value={row.recoveredDate || date}
                                     onChange={(e) =>
                                       updateLessonDraft(row.rowKey, {
                                         recoveredDate: e.target.value,
                                       })
                                     }
-                                    className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                                    className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1 font-mono text-xs text-slate-900 disabled:opacity-75 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                                   />
                                 </div>
                                 <div>
@@ -3234,14 +3336,14 @@ export function AttendanceModule({
                                     Recovered By
                                   </label>
                                   <select
-                                    disabled={isDateTermClosed}
+                                    disabled={isReadOnlyViewer || isDateTermClosed}
                                     value={row.recoveredByTeacherId || row.scheduledTeacherId}
                                     onChange={(e) =>
                                       updateLessonDraft(row.rowKey, {
                                         recoveredByTeacherId: e.target.value,
                                       })
                                     }
-                                    className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                                    className="mt-1 w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-900 disabled:opacity-75 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                                   >
                                     {tenant.teachers.map((t) => (
                                       <option key={t.id} value={t.id}>
@@ -3256,17 +3358,17 @@ export function AttendanceModule({
                             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                               <input
                                 type="text"
-                                disabled={isDateTermClosed}
+                                disabled={isReadOnlyViewer || isDateTermClosed}
                                 value={row.topicCovered}
                                 onChange={(e) =>
                                   updateLessonDraft(row.rowKey, { topicCovered: e.target.value })
                                 }
                                 placeholder="Topic / sub-strand covered..."
-                                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none disabled:opacity-75 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                               />
                               <input
                                 type="text"
-                                disabled={isDateTermClosed}
+                                disabled={isReadOnlyViewer || isDateTermClosed}
                                 value={row.remarks}
                                 onChange={(e) =>
                                   updateLessonDraft(row.rowKey, { remarks: e.target.value })
@@ -3276,7 +3378,7 @@ export function AttendanceModule({
                                     ? 'Reason missed & planned recovery slot...'
                                     : 'Optional delivery note...'
                                 }
-                                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none disabled:opacity-75 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                               />
                             </div>
                           </td>
@@ -3310,18 +3412,21 @@ export function AttendanceModule({
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleAutoLoadTeacherDuties}
-                      disabled={isDateTermClosed || !effectiveTChitTeacherId}
-                      className="inline-flex items-center gap-1.5 self-start whitespace-nowrap shrink-0 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40 sm:self-auto dark:border-blue-800/70 dark:bg-blue-950/40 dark:text-blue-300"
-                    >
-                      <UserPlus className="h-3.5 w-3.5" />
-                      Auto-Load Timetable Lessons
-                    </button>
+                    {!isReadOnlyViewer && (
+                      <button
+                        type="button"
+                        onClick={handleAutoLoadTeacherDuties}
+                        disabled={isDateTermClosed || !effectiveTChitTeacherId}
+                        className="inline-flex items-center gap-1.5 self-start whitespace-nowrap shrink-0 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40 sm:self-auto dark:border-blue-800/70 dark:bg-blue-950/40 dark:text-blue-300"
+                      >
+                        <UserPlus className="h-3.5 w-3.5" />
+                        Auto-Load Timetable Lessons
+                      </button>
+                    )}
                   </div>
 
-                  <form onSubmit={handleIssueTeacherLeaveChit} className="mt-4 space-y-4">
+                  {!isReadOnlyViewer && (
+                    <form onSubmit={handleIssueTeacherLeaveChit} className="mt-4 space-y-4">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
                       <div className="sm:col-span-3">
                         <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -3567,7 +3672,8 @@ export function AttendanceModule({
                         {tChitSaving ? 'Issuing Chit...' : 'Issue Teacher Leave Chit'}
                       </button>
                     </div>
-                  </form>
+                    </form>
+                  )}
 
                   {/* Teacher Leave Out Chits Register Table */}
                   {visibleTeacherLeaveChits.length > 0 && (
@@ -3823,7 +3929,7 @@ export function AttendanceModule({
             );
           })()}
         </>
-      ) : activeTab === 'rollcall' && isAdmin && rollCallTarget === 'teaching' ? (
+      ) : activeTab === 'rollcall' && canInspectAllAttendance && rollCallTarget === 'teaching' ? (
         <>
           {/* Teaching Staff Roll Call Controls Bar (Admin Only) */}
           <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800 dark:bg-slate-900">
@@ -3866,26 +3972,28 @@ export function AttendanceModule({
               </span>
             </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={markAllTeachingPresent}
-                disabled={filteredTeachingStaff.length === 0}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <CheckCheck className="h-3.5 w-3.5" />
-                Mark All Present
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveTeachingRollCall}
-                disabled={saving || filteredTeachingStaff.length === 0}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                <Save className="h-3.5 w-3.5" />
-                {saving ? 'Saving...' : 'Save Teaching Roll Call'}
-              </button>
-            </div>
+            {!isReadOnlyViewer && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={markAllTeachingPresent}
+                  disabled={filteredTeachingStaff.length === 0}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  Mark All Present
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveTeachingRollCall}
+                  disabled={saving || filteredTeachingStaff.length === 0}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {saving ? 'Saving...' : 'Save Teaching Roll Call'}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Teaching Staff Roll Call Table */}
@@ -3941,7 +4049,9 @@ export function AttendanceModule({
                               className="flex items-center gap-4"
                             >
                               <label
-                                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                                  isReadOnlyViewer ? 'cursor-default' : 'cursor-pointer'
+                                } ${
                                   entry.status === 'Present'
                                     ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/40 dark:text-emerald-300'
                                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
@@ -3949,6 +4059,7 @@ export function AttendanceModule({
                               >
                                 <input
                                   type="radio"
+                                  disabled={isReadOnlyViewer}
                                   name={`teaching-rollcall-status-${member.id}`}
                                   value="Present"
                                   checked={entry.status === 'Present'}
@@ -3964,7 +4075,9 @@ export function AttendanceModule({
                               </label>
 
                               <label
-                                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                                  isReadOnlyViewer ? 'cursor-default' : 'cursor-pointer'
+                                } ${
                                   entry.status === 'Absent'
                                     ? 'border-red-600 bg-red-50 text-red-800 dark:border-red-500 dark:bg-red-950/40 dark:text-red-300'
                                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
@@ -3972,6 +4085,7 @@ export function AttendanceModule({
                               >
                                 <input
                                   type="radio"
+                                  disabled={isReadOnlyViewer}
                                   name={`teaching-rollcall-status-${member.id}`}
                                   value="Absent"
                                   checked={entry.status === 'Absent'}
@@ -3990,6 +4104,7 @@ export function AttendanceModule({
                           <td className="px-4 py-2.5">
                             <input
                               type="text"
+                              disabled={isReadOnlyViewer}
                               value={entry.remarks}
                               onChange={(e) =>
                                 setTeachingDraft((prev) => ({
@@ -4002,7 +4117,7 @@ export function AttendanceModule({
                                   ? 'Reason for absence / lesson cover...'
                                   : 'Optional note...'
                               }
-                              className="w-full min-w-[200px] rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                              className="w-full min-w-[200px] rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none disabled:opacity-75 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                             />
                           </td>
                         </tr>
@@ -4031,15 +4146,15 @@ export function AttendanceModule({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-800/70 dark:bg-blue-950/40 dark:text-blue-300"
                 >
                   <FileText className="h-3.5 w-3.5" />
-                  Issue / Manage Leave Chits
+                  {isReadOnlyViewer ? 'View Teacher Leave Chits' : 'Issue / Manage Leave Chits'}
                 </button>
               </div>
             </div>
           )}
         </>
-      ) : activeTab === 'rollcall' && isAdmin && rollCallTarget === 'non-teaching' ? (
+      ) : activeTab === 'rollcall' && canInspectAllAttendance && rollCallTarget === 'non-teaching' ? (
         <>
-          {/* Non-Teaching Staff Roll Call Controls Bar (Admin Only) */}
+          {/* Non-Teaching Staff Roll Call Controls Bar */}
           <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800 dark:bg-slate-900">
             <div className="flex flex-wrap items-center gap-3">
               <div>
@@ -4080,37 +4195,39 @@ export function AttendanceModule({
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowAddNonTeaching((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <UserPlus className="h-3.5 w-3.5" />
-                {showAddNonTeaching ? 'Close Form' : 'Add Support Staff'}
-              </button>
-              <button
-                type="button"
-                onClick={markAllNonTeachingPresent}
-                disabled={filteredNonTeachingStaff.length === 0}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-              >
-                <CheckCheck className="h-3.5 w-3.5" />
-                Mark All Present
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveNonTeachingRollCall}
-                disabled={saving || filteredNonTeachingStaff.length === 0}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                <Save className="h-3.5 w-3.5" />
-                {saving ? 'Saving...' : 'Save Non-Teaching Roll Call'}
-              </button>
-            </div>
+            {!isReadOnlyViewer && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddNonTeaching((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  {showAddNonTeaching ? 'Close Form' : 'Add Support Staff'}
+                </button>
+                <button
+                  type="button"
+                  onClick={markAllNonTeachingPresent}
+                  disabled={filteredNonTeachingStaff.length === 0}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  Mark All Present
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveNonTeachingRollCall}
+                  disabled={saving || filteredNonTeachingStaff.length === 0}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {saving ? 'Saving...' : 'Save Non-Teaching Roll Call'}
+                </button>
+              </div>
+            )}
           </div>
 
-          {showAddNonTeaching && (
+          {!isReadOnlyViewer && showAddNonTeaching && (
             <form
               onSubmit={handleAddNonTeachingStaff}
               className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-12 sm:items-end dark:border-slate-800 dark:bg-slate-900"
@@ -4238,7 +4355,9 @@ export function AttendanceModule({
                               className="flex items-center gap-4"
                             >
                               <label
-                                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                                  isReadOnlyViewer ? 'cursor-default' : 'cursor-pointer'
+                                } ${
                                   entry.status === 'Present'
                                     ? 'border-emerald-600 bg-emerald-50 text-emerald-800 dark:border-emerald-500 dark:bg-emerald-950/40 dark:text-emerald-300'
                                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
@@ -4246,6 +4365,7 @@ export function AttendanceModule({
                               >
                                 <input
                                   type="radio"
+                                  disabled={isReadOnlyViewer}
                                   name={`nonteaching-rollcall-status-${member.id}`}
                                   value="Present"
                                   checked={entry.status === 'Present'}
@@ -4261,7 +4381,9 @@ export function AttendanceModule({
                               </label>
 
                               <label
-                                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                className={`inline-flex items-center gap-2 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors ${
+                                  isReadOnlyViewer ? 'cursor-default' : 'cursor-pointer'
+                                } ${
                                   entry.status === 'Absent'
                                     ? 'border-red-600 bg-red-50 text-red-800 dark:border-red-500 dark:bg-red-950/40 dark:text-red-300'
                                     : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
@@ -4269,6 +4391,7 @@ export function AttendanceModule({
                               >
                                 <input
                                   type="radio"
+                                  disabled={isReadOnlyViewer}
                                   name={`nonteaching-rollcall-status-${member.id}`}
                                   value="Absent"
                                   checked={entry.status === 'Absent'}
@@ -4287,6 +4410,7 @@ export function AttendanceModule({
                           <td className="px-4 py-2.5">
                             <input
                               type="text"
+                              disabled={isReadOnlyViewer}
                               value={entry.remarks}
                               onChange={(e) =>
                                 setNonTeachingDraft((prev) => ({
@@ -4299,7 +4423,7 @@ export function AttendanceModule({
                                   ? 'Reason for absence / shift cover...'
                                   : 'Optional note...'
                               }
-                              className="w-full min-w-[200px] rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                              className="w-full min-w-[200px] rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none disabled:opacity-75 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
                             />
                           </td>
                         </tr>
@@ -4311,7 +4435,7 @@ export function AttendanceModule({
             </div>
           </div>
         </>
-      ) : canUseTeacherLessonAttendance && rollCallTarget === 'teacher-lesson' ? (
+      ) : canViewTeacherLessonAttendance && rollCallTarget === 'teacher-lesson' ? (
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
@@ -4549,7 +4673,7 @@ export function AttendanceModule({
             </div>
           </div>
         </div>
-      ) : isAdmin && rollCallTarget === 'teaching' ? (
+      ) : canInspectAllAttendance && rollCallTarget === 'teaching' ? (
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
@@ -4603,7 +4727,7 @@ export function AttendanceModule({
             </table>
           </div>
         </div>
-      ) : isAdmin && rollCallTarget === 'non-teaching' ? (
+      ) : canInspectAllAttendance && rollCallTarget === 'non-teaching' ? (
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
