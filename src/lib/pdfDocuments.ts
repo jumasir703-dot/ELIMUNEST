@@ -9,20 +9,27 @@ import {
   summarizeIndependentVotelinesForStructure,
 } from './feesHelpers';
 import type { FinancialBooksReport } from './accounting';
-import type {
-  CbcLearnerMasteryLevel,
-  ExamCycle,
-  ExamResultStatus,
-  FeeInvoice,
-  FeeStructure,
-  IndependentVotelineItem,
-  LessonPlan,
-  PaymentRecord,
-  RecordOfWork,
-  SchemeOfWork,
-  Student,
-  TeacherLeaveOutChit,
-  Tenant,
+import {
+  DEFAULT_DAY_CLOSING_NOTE,
+  DEFAULT_DAY_OPENING_NOTE,
+  getTenantBellSchedule,
+  getTenantLessonRows,
+  type BellScheduleRow,
+  type CbcLearnerMasteryLevel,
+  type DayOfWeek,
+  type ExamCycle,
+  type ExamResultStatus,
+  type FeeInvoice,
+  type FeeStructure,
+  type IndependentVotelineItem,
+  type LessonPlan,
+  type PaymentRecord,
+  type RecordOfWork,
+  type SchemeOfWork,
+  type Student,
+  type TeacherLeaveOutChit,
+  type Tenant,
+  type TimetableSlot,
 } from '../shared/types';
 
 function safeFileSlug(raw: string): string {
@@ -2032,3 +2039,133 @@ export async function downloadTeacherLeaveChitPdf(
   );
   return fileName;
 }
+
+/* ============================================================================
+ * 10. WEEKLY SCHOOL TIMETABLE PDF (TimetableModule)
+ * ============================================================================ */
+
+export interface TimetablePdfInput {
+  tenant: Tenant;
+  slots: TimetableSlot[];
+  viewMode: 'grade' | 'teacher' | 'room';
+  grade?: string;
+  section?: string;
+  teacherName?: string;
+  teacherDepartment?: string;
+  room?: string;
+}
+
+export async function downloadTimetablePdf(input: TimetablePdfInput): Promise<string> {
+  const { tenant, slots, viewMode, grade, section, teacherName, teacherDepartment, room } = input;
+  const bellSchedule: BellScheduleRow[] = getTenantBellSchedule(tenant);
+  const lessonRows = getTenantLessonRows(tenant);
+  const days: DayOfWeek[] = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
+
+  const scopeTitle =
+    viewMode === 'teacher'
+      ? `TEACHER TIMETABLE: ${teacherName || 'Faculty Member'}`
+      : viewMode === 'room'
+      ? `ROOM / LAB TIMETABLE: ${room || 'Classroom'}`
+      : `CLASS TIMETABLE: ${grade || ''} · STREAM ${section || ''}`;
+
+  const scopeValue =
+    viewMode === 'teacher'
+      ? teacherDepartment || 'Teaching Staff'
+      : viewMode === 'room'
+      ? room || 'Room'
+      : `${grade || ''} (${section || ''})`;
+
+  const subtitle = `${lessonRows.length}-Period Daily Timetable | Academic Year ${tenant.academicYear} | ${tenant.currentTerm}`;
+
+  const pdf = new BrandedPdfCanvas(tenant, 'landscape');
+  await pdf.drawHeader(tenant, scopeTitle.toUpperCase(), subtitle, [
+    { label: 'Scope', value: scopeValue },
+    { label: 'Term', value: tenant.currentTerm },
+    { label: 'Scheduled', value: `${slots.length} lesson${slots.length === 1 ? '' : 's'}` },
+  ]);
+
+  const openingNote =
+    tenant.dayOpeningNote !== undefined ? tenant.dayOpeningNote : DEFAULT_DAY_OPENING_NOTE;
+  if (openingNote && openingNote.trim()) {
+    pdf.drawKeyValuePanel('Morning Opening / Assembly', openingNote, 'blue');
+  }
+
+  const columns: PdfTableColumn[] = [
+    { header: 'Lesson & Time', width: 112 },
+    { header: 'Monday', width: 132 },
+    { header: 'Tuesday', width: 132 },
+    { header: 'Wednesday', width: 132 },
+    { header: 'Thursday', width: 132 },
+    { header: 'Friday', width: 132 },
+  ];
+
+  const rows = bellSchedule.map((row) => {
+    if (row.kind === 'break') {
+      return {
+        cells: [
+          `${row.label}\n${row.time}`,
+          row.label,
+          row.label,
+          row.label,
+          row.label,
+          row.label,
+        ],
+        style: {
+          bold: true,
+          fillRgb: [254, 243, 199] as [number, number, number],
+          textRgb: [146, 64, 14] as [number, number, number],
+        },
+      };
+    }
+
+    const period = row.period as number;
+    const dayCells = days.map((day) => {
+      const cellSlots = slots.filter((s) => s.day === day && s.period === period);
+      if (cellSlots.length === 0) return '-';
+      return cellSlots
+        .map((s) => {
+          if (viewMode === 'grade') {
+            return [s.subject, s.teacherName, s.room ? `[${s.room}]` : '']
+              .filter(Boolean)
+              .join('\n');
+          }
+          if (viewMode === 'teacher') {
+            return [s.subject, `${s.grade} · Stream ${s.section}`, s.room ? `[${s.room}]` : '']
+              .filter(Boolean)
+              .join('\n');
+          }
+          return [s.subject, `${s.grade} · Stream ${s.section}`, s.teacherName]
+            .filter(Boolean)
+            .join('\n');
+        })
+        .join('\n---\n');
+    });
+
+    return {
+      cells: [`${row.label}\n${row.time}`, ...dayCells],
+    };
+  });
+
+  pdf.drawTable(columns, rows, {
+    fontSize: 7.8,
+    emptyText: 'No bell schedule rows configured.',
+  });
+
+  const closingNote =
+    tenant.dayClosingNote !== undefined ? tenant.dayClosingNote : DEFAULT_DAY_CLOSING_NOTE;
+  if (closingNote && closingNote.trim()) {
+    pdf.drawKeyValuePanel('Closing / Co-Curricular Schedule', closingNote, 'slate');
+  }
+
+  const scopeSlug =
+    viewMode === 'teacher'
+      ? `teacher-${teacherName || 'staff'}`
+      : viewMode === 'room'
+      ? `room-${room || 'lab'}`
+      : `${grade || 'class'}-stream-${section || 'a'}`;
+
+  const fileName = `${tenant.slug}-timetable-${safeFileSlug(scopeSlug)}.pdf`;
+  pdf.saveWithFooters(fileName, `${tenant.name} | ${scopeTitle} | ${tenant.currentTerm}`);
+  return fileName;
+}
+

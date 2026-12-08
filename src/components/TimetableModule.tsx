@@ -4,6 +4,7 @@ import {
   BookOpen,
   CalendarCog,
   Check,
+  Download,
   Lock,
   LockOpen,
   Pencil,
@@ -15,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { saasApi } from '../lib/api';
+import { downloadTimetablePdf } from '../lib/pdfDocuments';
 import type { SystemNavigationTarget } from '../lib/globalSearch';
 import { DaySchedulePanel } from './timetable/DaySchedulePanel';
 import { LessonCardsPanel } from './timetable/LessonCardsPanel';
@@ -101,6 +103,7 @@ export function TimetableModule({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
 
   useEffect(() => {
     if (!navigationTarget || navigationTarget.module !== 'timetable') return;
@@ -588,6 +591,28 @@ export function TimetableModule({
     }
   }
 
+  async function handleDownloadTimetablePdf() {
+    setExportingPdf(true);
+    try {
+      const selectedTeacher = tenant.teachers.find((t) => t.id === selectedTeacherId);
+      const fileName = await downloadTimetablePdf({
+        tenant,
+        slots: filteredSlots,
+        viewMode,
+        grade: selectedGrade,
+        section: selectedSection,
+        teacherName: selectedTeacher?.name,
+        teacherDepartment: selectedTeacher?.department,
+        room: selectedRoom,
+      });
+      onNotify(`Downloaded Timetable PDF (${fileName}).`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to generate timetable PDF.', 'error');
+    } finally {
+      setExportingPdf(false);
+    }
+  }
+
   async function handleGenerateTimetable(e: React.FormEvent) {
     e.preventDefault();
     if (genScope === 'cluster' && genTargetGrades.length === 0) {
@@ -1050,6 +1075,16 @@ export function TimetableModule({
               </button>
             </div>
           )}
+
+          <button
+            type="button"
+            onClick={handleDownloadTimetablePdf}
+            disabled={exportingPdf}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Download className="h-4 w-4" />
+            {exportingPdf ? 'Exporting PDF...' : 'Download PDF'}
+          </button>
 
           {!isReadOnlyViewer && (
             <>
