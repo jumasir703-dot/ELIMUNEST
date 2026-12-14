@@ -99,8 +99,7 @@ export const DEFAULT_DEV_BOOTSTRAP_PASSWORD = 'ElimuDev2026!';
  * Initial password for the platform Developer account.
  * Read from DEVELOPER_BOOTSTRAP_PASSWORD (set it in .env / the hosting dashboard, never in code).
  * In production without DEVELOPER_BOOTSTRAP_PASSWORD, a random one-time password is generated.
- * In development/preview mode without DEVELOPER_BOOTSTRAP_PASSWORD, a deterministic dev password
- * is used so container restarts never scramble developer access.
+ * Outside the automated test suite a random one-time password is always generated (never a fixed one).
  */
 export function resolveDeveloperBootstrapPassword(): { password: string; fromEnv: boolean } {
   const fromEnv = (process.env.DEVELOPER_BOOTSTRAP_PASSWORD || '').trim();
@@ -112,7 +111,10 @@ export function resolveDeveloperBootstrapPassword(): { password: string; fromEnv
       return { password: fromEnv, fromEnv: true };
     }
   }
-  if (process.env.NODE_ENV !== 'production') {
+  // The fixed password is public (it is in the repository), so it is only ever used by the automated
+  // test suite. Any real run (production, preview, local dev) gets a random one-time password,
+  // printed once in the server log, unless DEVELOPER_BOOTSTRAP_PASSWORD is set.
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST) {
     return { password: DEFAULT_DEV_BOOTSTRAP_PASSWORD, fromEnv: false };
   }
   return { password: generateOneTimePassword(), fromEnv: false };

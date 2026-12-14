@@ -1,7 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
-import * as XLSX from 'xlsx';
+import {
+  LOGIN_MAX_FAILURES,
+  clearLoginFailures,
+  loginLockMinutesLeft,
+  recordLoginFailure,
+  resetLoginCountersForTests,
+} from './lib/sharedCounters.ts';
+import {
+  SpreadsheetRejectedError,
+  parseCsvText,
+  parseUploadedWorkbook,
+} from './lib/safeSpreadsheet.ts';
 import {
   addDaysIso,
   ALL_TENANT_MODULES,
@@ -372,7 +383,6 @@ export class TenantStore {
     string,
     { code: string; expiresAt: number; attempts: number }
   >();
-  private loginAttempts = new Map<string, { count: number; lockedUntil: number }>();
   private resetRequestsByEmail = new Map<string, number[]>();
   private resetRequestsByIp = new Map<string, number[]>();
   private initPromise: Promise<void> | null = null;
@@ -476,7 +486,7 @@ export class TenantStore {
             ? `[elimuNest] Created ${DEVELOPER_EMAIL} with the password from DEVELOPER_BOOTSTRAP_PASSWORD.`
             : isProd
             ? `[elimuNest] Created ${DEVELOPER_EMAIL} with one-time password: ${password} (change required on first login). Set DEVELOPER_BOOTSTRAP_PASSWORD to choose your own.`
-            : `[elimuNest] Created ${DEVELOPER_EMAIL} with default dev password: ${password}.`
+            : `[elimuNest] Created ${DEVELOPER_EMAIL} with one-time password: ${password}. Set DEVELOPER_BOOTSTRAP_PASSWORD to choose your own.`
         );
       })();
     }
@@ -1890,7 +1900,7 @@ export class TenantStore {
       throw new Error('resetForTests can only be used in test mode');
     }
     this.passwordResetChallenges.clear();
-    this.loginAttempts.clear();
+    resetLoginCountersForTests();
     this.resetRequestsByEmail.clear();
     this.resetRequestsByIp.clear();
     const { state, devCredentials } = await createSeedDatabase({
@@ -4935,11 +4945,12 @@ export class TenantStore {
       throw new ConflictError('Enter both your email and password.', 400);
     }
 
-    const attempt = this.loginAttempts.get(email);
-    if (attempt && attempt.lockedUntil > Date.now()) {
-      const mins = Math.max(1, Math.ceil((attempt.lockedUntil - Date.now()) / 60_000));
+    // Lockout counters live in shared storage (Upstash/KV) when configured, so they survive
+    // serverless cold starts and are shared across instances; otherwise they use process memory.
+    const lockedMinutes = await loginLockMinutesLeft(email);
+    if (lockedMinutes > 0) {
       throw new ConflictError(
-        `Too many failed sign-in attempts for this account. Try again in ${mins} minute(s).`,
+        `Too many failed sign-in attempts for this account. Try again in ${lockedMinutes} minute(s).`,
         429
       );
     }
@@ -4947,22 +4958,17 @@ export class TenantStore {
     const stored = (this.state.users || []).find((u) => u.email.toLowerCase() === email);
     const valid = stored ? await verifyPassword(password, stored.passwordHash) : false;
     if (!stored || !valid) {
-      const nextCount = (attempt && attempt.lockedUntil <= Date.now() ? 0 : attempt?.count || 0) + 1;
-      if (nextCount >= 5) {
-        this.loginAttempts.set(email, {
-          count: nextCount,
-          lockedUntil: Date.now() + 15 * 60_000,
-        });
+      const failures = await recordLoginFailure(email);
+      if (failures >= LOGIN_MAX_FAILURES) {
         throw new ConflictError(
           'Too many failed sign-in attempts for this account. Try again in 15 minutes.',
           429
         );
       }
-      this.loginAttempts.set(email, { count: nextCount, lockedUntil: 0 });
       throw new ConflictError('Invalid email or password.', 401);
     }
 
-    this.loginAttempts.delete(email);
+    await clearLoginFailures(email);
 
     if (stored.status !== 'Active') {
       throw new ConflictError('This user account has been disabled by your school administrator.', 403);
@@ -13731,25 +13737,19 @@ export class TenantStore {
     if (Array.isArray(input.rows)) {
       rawRecords = input.rows;
     } else if (typeof input.fileBase64 === 'string' && input.fileBase64.trim()) {
-      const cleanBase64 = input.fileBase64.replace(/^data:[^;]+;base64,/, '').trim();
-      const buf = Buffer.from(cleanBase64, 'base64');
-      const wb = XLSX.read(buf, { type: 'buffer', cellDates: false });
-      const firstSheet = wb.SheetNames[0];
-      if (!firstSheet) {
-        throw new ConflictError('Uploaded workbook contains no readable worksheet.', 400);
+      try {
+        rawRecords = parseUploadedWorkbook(input.fileBase64);
+      } catch (err) {
+        if (err instanceof SpreadsheetRejectedError) throw new ConflictError(err.message, 400);
+        throw err;
       }
-      rawRecords = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheet], {
-        defval: '',
-      });
     } else if (typeof input.csvText === 'string' && input.csvText.trim()) {
-      const wb = XLSX.read(input.csvText, { type: 'string', raw: true });
-      const firstSheet = wb.SheetNames[0];
-      if (!firstSheet) {
-        throw new ConflictError('CSV input contains no readable rows.', 400);
+      try {
+        rawRecords = parseCsvText(input.csvText);
+      } catch (err) {
+        if (err instanceof SpreadsheetRejectedError) throw new ConflictError(err.message, 400);
+        throw err;
       }
-      rawRecords = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheet], {
-        defval: '',
-      });
     } else {
       throw new ConflictError('Provide a CSV, Excel file, or parsed rows to import.', 400);
     }
