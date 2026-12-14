@@ -7,6 +7,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import helmet from 'helmet';
 import cors from 'cors';
 import rateLimit from 'express-rate-limit';
+import { sharedRateLimitStore } from './server/lib/sharedCounters.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   ConflictError,
@@ -99,7 +100,8 @@ app.use(
             styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
             fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
             imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-            connectSrc: ["'self'", 'ws:', 'wss:'],
+            // Same-origin websockets are covered by 'self'; only encrypted external sockets are allowed (no plain ws:).
+            connectSrc: ["'self'", 'wss:'],
             objectSrc: ["'none'"],
             baseUri: ["'self'"],
             formAction: ["'self'"],
@@ -394,6 +396,7 @@ app.use('/api', async (_req, _res, next) => {
 
 // Rate Limiters
 const loginLimiter = rateLimit({
+  store: sharedRateLimitStore('login'),
   windowMs: 15 * 60 * 1000,
   max: 30,
   // Tests log in many times from one IP; production limits are unchanged.
@@ -404,6 +407,7 @@ const loginLimiter = rateLimit({
 });
 
 const registerLimiter = rateLimit({
+  store: sharedRateLimitStore('register'),
   windowMs: 15 * 60 * 1000,
   max: 15,
   // The suite registers many accounts from one IP; production limits are unchanged.
@@ -414,6 +418,7 @@ const registerLimiter = rateLimit({
 });
 
 const passwordResetLimiter = rateLimit({
+  store: sharedRateLimitStore('passwordReset'),
   windowMs: 15 * 60 * 1000,
   max: 15,
   standardHeaders: true,
@@ -422,6 +427,7 @@ const passwordResetLimiter = rateLimit({
 });
 
 const directoryLimiter = rateLimit({
+  store: sharedRateLimitStore('directory'),
   windowMs: 15 * 60 * 1000,
   max: 60,
   standardHeaders: true,
@@ -430,6 +436,7 @@ const directoryLimiter = rateLimit({
 });
 
 const webhookLimiter = rateLimit({
+  store: sharedRateLimitStore('webhook'),
   windowMs: 60 * 1000,
   max: 120,
   standardHeaders: true,
@@ -1630,6 +1637,7 @@ app.get('/api/workspace', (req: AuthenticatedRequest, res, next) => {
 
 // Parent: claim another child (admission number + guardian phone on file must both match)
 const parentLinkLimiter = rateLimit({
+  store: sharedRateLimitStore('parentLink'),
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
