@@ -1880,7 +1880,7 @@ export function DeveloperPanel({
                           className="h-9 w-48 rounded-lg border border-slate-200 bg-white px-3 text-xs focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950"
                         />
                         <div className="flex rounded-lg border border-slate-200 p-0.5 dark:border-slate-700">
-                          {(['All', 'Active', 'Trial', 'Suspended'] as const).map((st) => (
+                          {(['All', 'Pending', 'Active', 'Trial', 'Suspended'] as const).map((st) => (
                             <button
                               key={st}
                               type="button"

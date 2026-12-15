@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   ArrowDownRight,
   ArrowLeftRight,
@@ -27,7 +26,10 @@ import {
 } from 'lucide-react';
 import { saasApi } from '../lib/api';
 import type { SystemNavigationTarget } from '../lib/globalSearch';
-import { createBrandedWorksheetFromObjects } from '../lib/documentBranding';
+import {
+  createBrandedWorksheetFromObjects,
+  downloadExcelWorkbook,
+} from '../lib/documentBranding';
 import { formatCurrency, formatDateShort } from '../lib/format';
 import {
   EXPENSE_ATTACHMENT_TYPES,
@@ -244,12 +246,44 @@ export function FinanceModule({
     [activeExpenses, docsModalExpenseId]
   );
 
+  const [signedPreviewBlobUrl, setSignedPreviewBlobUrl] = useState<string | null>(null);
+
   const activePreviewAttachment: ExpenseAttachment | null = useMemo(() => {
     if (!docsModalExpense) return null;
     const list = docsModalExpense.attachments || [];
     if (list.length === 0) return null;
     return list.find((a) => a.id === previewAttachmentId) || list[0];
   }, [docsModalExpense, previewAttachmentId]);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    setSignedPreviewBlobUrl(null);
+    if (!activePreviewAttachment || !activePreviewAttachment.mimeType.startsWith('image/')) {
+      return;
+    }
+    const sourceUrl = activePreviewAttachment.signedUrl || activePreviewAttachment.dataUrl;
+    if (!sourceUrl) return;
+    if (sourceUrl.startsWith('data:')) {
+      setSignedPreviewBlobUrl(sourceUrl);
+      return;
+    }
+    fetch(sourceUrl, { credentials: 'include' })
+      .then(async (resp) => {
+        if (!resp.ok) throw new Error('Unable to load image preview');
+        const blob = await resp.blob();
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSignedPreviewBlobUrl(objectUrl);
+      })
+      .catch(() => {
+        if (active) setSignedPreviewBlobUrl(null);
+      });
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [activePreviewAttachment]);
 
   const treasurySummary = useMemo(() => {
     const collectedRevenue = invoices.reduce((sum, inv) => sum + inv.paidAmount, 0);
@@ -537,7 +571,7 @@ export function FinanceModule({
     }
   }
 
-  function handleExportExpensesExcel() {
+  async function handleExportExpensesExcel() {
     if (filteredExpenses.length === 0) {
       onNotify('No expense vouchers match the current filter to export.', 'error');
       return;
@@ -569,10 +603,11 @@ export function FinanceModule({
         colWidths: [16, 12, 32, 24, 24, 10, 14, 16, 18, 18, 14, 36, 18, 28],
       }
     );
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Expense Vouchers');
     const safeSlug = tenant.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    XLSX.writeFile(wb, `${safeSlug}-expenses-${new Date().toISOString().slice(0, 10)}.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...ws, name: 'Expense Vouchers' }],
+      `${safeSlug}-expenses-${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
     onNotify(`Exported ${filteredExpenses.length} expense vouchers to Excel.`);
   }
 
@@ -1405,7 +1440,7 @@ export function FinanceModule({
                       Attach Supporting Documents (Receipts, Signed Vouchers, LPOs)
                     </label>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Upload scanned receipts, PDFs, or signed vouchers (max 2.4 MB per file, up to 6 files).
+                      Upload scanned PNG/JPEG receipts or PDF signed vouchers (max 2.4 MB per file, up to 6 files).
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1424,7 +1459,7 @@ export function FinanceModule({
                       ref={createFileInputRef}
                       type="file"
                       multiple
-                      accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv"
+                      accept="image/png,image/jpeg,application/pdf,.png,.jpg,.jpeg,.pdf"
                       onChange={(e) => handleStageFiles(e.target.files)}
                       className="hidden"
                     />
@@ -1600,14 +1635,16 @@ export function FinanceModule({
                             </button>
 
                             <div className="flex shrink-0 items-center gap-1">
-                              <a
-                                href={att.dataUrl}
-                                download={att.fileName}
-                                title="Download document"
-                                className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-white"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                              </a>
+                              {(att.signedUrl || att.dataUrl) && (
+                                <a
+                                  href={att.signedUrl || att.dataUrl}
+                                  download={att.fileName}
+                                  title="Download document"
+                                  className="rounded p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-white"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                </a>
+                              )}
                               {canManageExpenses &&
                                 docsModalExpense.status !== 'Paid' &&
                                 !docsModalExpense.reversed && (
@@ -1639,7 +1676,7 @@ export function FinanceModule({
                   ) : (
                     <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
                       <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                        Attach Additional Receipt or Signed Voucher
+                        Attach Additional Receipt or Signed Voucher (PNG, JPEG, PDF)
                       </label>
                       <div className="flex flex-col gap-2">
                         <select
@@ -1658,7 +1695,7 @@ export function FinanceModule({
                         <input
                           ref={existingFileInputRef}
                           type="file"
-                          accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.csv"
+                          accept="image/png,image/jpeg,application/pdf,.png,.jpg,.jpeg,.pdf"
                           onChange={(e) => handleUploadAttachmentToExisting(e.target.files)}
                           className="hidden"
                         />
@@ -1688,7 +1725,7 @@ export function FinanceModule({
                       Select or upload a supporting document to preview
                     </p>
                     <p className="mt-1">
-                      Images and PDF vouchers render inline; office spreadsheets download directly.
+                      Verified PNG and JPEG receipts render securely; PDF vouchers download via signed links.
                     </p>
                   </div>
                 ) : (
@@ -1703,29 +1740,26 @@ export function FinanceModule({
                           {formatDateShort(activePreviewAttachment.uploadedAt)}
                         </p>
                       </div>
-                      <a
-                        href={activePreviewAttachment.dataUrl}
-                        download={activePreviewAttachment.fileName}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Download
-                      </a>
+                      {(activePreviewAttachment.signedUrl || activePreviewAttachment.dataUrl) && (
+                        <a
+                          href={activePreviewAttachment.signedUrl || activePreviewAttachment.dataUrl}
+                          download={activePreviewAttachment.fileName}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Download
+                        </a>
+                      )}
                     </div>
 
                     <div className="flex flex-1 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                      {activePreviewAttachment.mimeType.startsWith('image/') ? (
+                      {activePreviewAttachment.mimeType.startsWith('image/') &&
+                      signedPreviewBlobUrl ? (
                         <img
-                          src={activePreviewAttachment.dataUrl}
+                          src={signedPreviewBlobUrl}
                           alt={activePreviewAttachment.fileName}
                           referrerPolicy="no-referrer"
                           className="max-h-[420px] w-auto object-contain p-2"
-                        />
-                      ) : activePreviewAttachment.mimeType === 'application/pdf' ? (
-                        <iframe
-                          src={activePreviewAttachment.dataUrl}
-                          title={activePreviewAttachment.fileName}
-                          className="h-[420px] w-full"
                         />
                       ) : (
                         <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
@@ -1734,7 +1768,9 @@ export function FinanceModule({
                             {activePreviewAttachment.fileName}
                           </p>
                           <p className="mt-1">
-                            Inline preview is available for images and PDFs. Use Download above to open this file.
+                            {activePreviewAttachment.mimeType === 'application/pdf'
+                              ? 'PDF files are served with Content-Disposition: attachment via signed URLs. Use Download above to inspect locally.'
+                              : 'Use Download above to open this verified file safely.'}
                           </p>
                         </div>
                       )}

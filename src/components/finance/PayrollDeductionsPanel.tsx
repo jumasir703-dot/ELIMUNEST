@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
 import { jsPDF } from 'jspdf';
-import * as XLSX from 'xlsx';
 import { Download, FileText, Plus, RotateCcw, Trash2, Users, X } from 'lucide-react';
 import {
   createBrandedWorksheetFromObjects,
+  downloadExcelWorkbook,
   loadLogoPngDataUrl,
   resolveTenantDocumentMeta,
 } from '../../lib/documentBranding';
@@ -173,12 +173,11 @@ export function PayrollDeductionsPanel({
     }
   }
 
-  function handleExportPayrollExcel() {
+  async function handleExportPayrollExcel() {
     if (scopedEntries.length === 0) {
       onNotify('No payroll entries in this period to export.', 'error');
       return;
     }
-    const wb = XLSX.utils.book_new();
     const masterRows = scopedEntries.map((p) => {
       const empNssf = p.employerNssf ?? p.nssf;
       const empHousing = p.employerHousingLevy ?? p.housingLevy;
@@ -248,9 +247,13 @@ export function PayrollDeductionsPanel({
       }
     );
 
-    XLSX.utils.book_append_sheet(wb, masterWs, 'Payroll Master');
-    XLSX.utils.book_append_sheet(wb, statutoryWs, 'P9 & Statutory Returns');
-    XLSX.writeFile(wb, `${tenant.slug}-payroll-statutory-${payPeriod}.xlsx`);
+    await downloadExcelWorkbook(
+      [
+        { ...masterWs, name: 'Payroll Master' },
+        { ...statutoryWs, name: 'P9 & Statutory Returns' },
+      ],
+      `${tenant.slug}-payroll-statutory-${payPeriod}.xlsx`
+    );
     onNotify(`Exported Payroll & Statutory Returns (${payPeriod}) to Excel.`);
   }
 

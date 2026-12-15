@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,7 +12,8 @@ import {
 import { saasApi } from '../lib/api';
 import {
   createBrandedWorksheetFromObjects,
-  parseExcelSheetRowsSmart,
+  downloadExcelWorkbook,
+  readSpreadsheetFileSmart,
 } from '../lib/documentBranding';
 import { computeClientGrade } from '../lib/format';
 import {
@@ -416,7 +416,7 @@ export function ExamResultsEntryPanel({
     });
   }
 
-  function handleDownloadTemplate() {
+  async function handleDownloadTemplate() {
     if (cohortStudents.length === 0) {
       onNotify(
         `No active students found in ${selectedGrade} Stream ${effectiveStream}.`,
@@ -463,16 +463,13 @@ export function ExamResultsEntryPanel({
       `${selectedExamType} Marks Template (${selectedGrade} Stream ${effectiveStream})`,
       rows
     );
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(
-      workbook,
-      worksheet,
-      `${selectedGrade} ${effectiveStream}`.slice(0, 31)
-    );
     const safeName = `${selectedExamType}-${selectedGrade}-Stream-${effectiveStream}`
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
       .toLowerCase();
-    XLSX.writeFile(workbook, `${tenant.slug}-${safeName}-marks-template.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...worksheet, name: `${selectedGrade} ${effectiveStream}`.slice(0, 31) }],
+      `${tenant.slug}-${safeName}-marks-template.xlsx`
+    );
     onNotify(
       `Downloaded branded Excel template with ${allowedSubjects.length} assigned subject column(s) for ${selectedGrade} Stream ${effectiveStream}.`
     );
@@ -496,16 +493,7 @@ export function ExamResultsEntryPanel({
     }
 
     try {
-      const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer, { type: 'array' });
-      const firstSheetName = workbook.SheetNames[0];
-      if (!firstSheetName) {
-        onNotify('The uploaded Excel file contains no sheets.', 'error');
-        return;
-      }
-
-      const sheet = workbook.Sheets[firstSheetName];
-      const rows = parseExcelSheetRowsSmart(sheet, [
+      const rows = await readSpreadsheetFileSmart(file, [
         'adm',
         'student',
         'name',

@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import { CheckCircle2, Download, FileText, Plus, Printer, X, XCircle } from 'lucide-react';
 import { TenantDocumentHeader } from '../TenantDocumentHeader';
-import { createBrandedWorksheetFromObjects } from '../../lib/documentBranding';
+import {
+  createBrandedWorksheetFromObjects,
+  downloadExcelWorkbook,
+} from '../../lib/documentBranding';
 import { downloadBudgetReportPdf } from '../../lib/pdfDocuments';
 import { saasApi } from '../../lib/api';
 import { formatCurrency, formatDateShort } from '../../lib/format';
@@ -400,7 +402,7 @@ export function BudgetTrackingPanel({
     }
   }
 
-  function handleExportBudgetExcel() {
+  async function handleExportBudgetExcel() {
     const sheetRows = rows.map((r) => ({
       Category: r.category,
       Fiscal_Year: r.fiscalYear,
@@ -420,9 +422,10 @@ export function BudgetTrackingPanel({
       `Departmental Budget Tracking & Approvals (${selectedFiscalYear} · ${selectedTerm})`,
       sheetRows
     );
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Budget Variance');
-    XLSX.writeFile(wb, `${tenant.slug}-budget-tracking-${new Date().toISOString().slice(0, 10)}.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...ws, name: 'Budget Variance' }],
+      `${tenant.slug}-budget-tracking-${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
     onNotify('Exported Budget vs Actuals Variance report to Excel.');
   }
 

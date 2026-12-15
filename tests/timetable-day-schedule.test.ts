@@ -1,9 +1,9 @@
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import request from 'supertest';
 import { app, store } from '../server';
+import { loginAs, type TestSessionClient } from './helpers/authTestHelper';
 
 describe('Timetable HTTP routes: day-schedule and subject-constraints', () => {
-  let adminToken = '';
+  let adminClient: TestSessionClient;
   let tenantId = '';
 
   beforeAll(async () => {
@@ -13,14 +13,9 @@ describe('Timetable HTTP routes: day-schedule and subject-constraints', () => {
   beforeEach(async () => {
     const { devCredentials } = await store.resetForTests({ empty: false });
     const cred = devCredentials.find((c) => c.role === 'Admin')!;
-    const login = await request(app)
-      .post('/api/auth/login')
-      .send({ email: cred.email, password: cred.password });
-    const chg = await request(app)
-      .post('/api/auth/change-password')
-      .set('Authorization', `Bearer ${login.body.token}`)
-      .send({ currentPassword: cred.password, newPassword: 'TimetableAdmin2026!' });
-    adminToken = chg.body.token;
+    const login = await loginAs(app, cred.email, cred.password, 'TimetableAdmin2026!');
+    expect(login.res.status).toBe(200);
+    adminClient = login.client;
     tenantId = store.listTenants()[0].id;
   });
 
@@ -33,9 +28,8 @@ describe('Timetable HTTP routes: day-schedule and subject-constraints', () => {
       { id: 'r4', kind: 'lesson', label: 'Lesson 4', startTime: '10:35', endTime: '11:20' },
     ];
 
-    const res = await request(app)
+    const res = await adminClient
       .put('/api/timetable/day-schedule')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         bellSchedule: customSchedule,
@@ -45,22 +39,23 @@ describe('Timetable HTTP routes: day-schedule and subject-constraints', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.bellSchedule).toHaveLength(5);
-    expect(res.body.bellSchedule.filter((r: { kind: string }) => r.kind === 'lesson').map((r: { period: number }) => r.period)).toEqual([1, 2, 3, 4]);
+    expect(
+      res.body.bellSchedule
+        .filter((r: { kind: string }) => r.kind === 'lesson')
+        .map((r: { period: number }) => r.period)
+    ).toEqual([1, 2, 3, 4]);
     expect(res.body.dayOpeningNote).toBe('07:40 – 08:00 Assembly');
     expect(res.body.dayClosingNote).toBe('15:30 – 16:30 Games');
 
-    const ws = await request(app)
-      .get(`/api/workspace?tenantId=${encodeURIComponent(tenantId)}`)
-      .set('Authorization', `Bearer ${adminToken}`);
+    const ws = await adminClient.get(`/api/workspace?tenantId=${encodeURIComponent(tenantId)}`);
     expect(ws.status).toBe(200);
     expect(ws.body.tenant.bellSchedule).toHaveLength(5);
     expect(ws.body.tenant.dayOpeningNote).toBe('07:40 – 08:00 Assembly');
   });
 
   it('saves subject constraints via PUT /api/timetable/subject-constraints without hitting :id route', async () => {
-    const res = await request(app)
+    const res = await adminClient
       .put('/api/timetable/subject-constraints')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         subjectConstraints: [
@@ -81,16 +76,15 @@ describe('Timetable HTTP routes: day-schedule and subject-constraints', () => {
   });
 
   it('solves timetable for only a single selected stream via POST /api/timetable/solve cohorts filter', async () => {
-    const buildRes = await request(app)
+    const buildRes = await adminClient
       .post('/api/timetable/lessons/build')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({ grades: ['Grade 7'], replace: true });
     expect(buildRes.status).toBe(200);
 
-    const beforeWs = await request(app)
-      .get(`/api/workspace?tenantId=${encodeURIComponent(tenantId)}`)
-      .set('Authorization', `Bearer ${adminToken}`);
+    const beforeWs = await adminClient.get(
+      `/api/workspace?tenantId=${encodeURIComponent(tenantId)}`
+    );
     const g7bLessons = (beforeWs.body.tenant.timetableLessons || []).filter(
       (l: { grade: string; section: string }) => l.grade === 'Grade 7' && l.section === 'B'
     );
@@ -99,21 +93,19 @@ describe('Timetable HTTP routes: day-schedule and subject-constraints', () => {
       .map((s: { id: string }) => s.id)
       .sort();
 
-    // Ensure Grade 7 Stream B exists in lessons so our test proves it wasn't touched when solving only Stream A
     expect(g7bLessons.length).toBeGreaterThan(0);
 
-    const solveRes = await request(app)
+    const solveRes = await adminClient
       .post('/api/timetable/solve')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({ cohorts: [{ grade: 'Grade 7', section: 'A' }], assignRooms: false, seed: 42 });
 
     expect(solveRes.status).toBe(200);
     expect(solveRes.body.placedPeriods).toBeGreaterThan(0);
 
-    const afterWs = await request(app)
-      .get(`/api/workspace?tenantId=${encodeURIComponent(tenantId)}`)
-      .set('Authorization', `Bearer ${adminToken}`);
+    const afterWs = await adminClient.get(
+      `/api/workspace?tenantId=${encodeURIComponent(tenantId)}`
+    );
     const g7aAfterSlots = (afterWs.body.timetable || []).filter(
       (s: { grade: string; section: string }) => s.grade === 'Grade 7' && s.section === 'A'
     );

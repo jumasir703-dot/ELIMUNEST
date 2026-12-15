@@ -1,7 +1,29 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
-import * as XLSX from 'xlsx';
+import {
+  ALLOWED_ATTACHMENT_MIME_TYPES,
+  createSignedFileUrl,
+  deletePrivateUpload,
+  MAX_ATTACHMENT_BYTES,
+  savePrivateUpload,
+  type AllowedUploadMimeType,
+} from './lib/fileSecurity.ts';
+import {
+  parseBase64XlsxWithLimits,
+  parseCsvTextWithLimits,
+} from './lib/excelSecurity.ts';
+import {
+  canRoleAccessFinanceWorkspace,
+  canRoleAccessPayroll,
+  sanitizeStudentForPortal,
+  sanitizeTenantForRole,
+} from './lib/roleAllowlists.ts';
+import {
+  decryptSensitiveStateFromStorage,
+  encryptSensitiveStateForStorage,
+  isFieldEncryptionConfigured,
+} from './lib/fieldCrypto.ts';
 import {
   addDaysIso,
   ALL_TENANT_MODULES,
@@ -82,6 +104,8 @@ import {
   DEFAULT_CURRENCY,
   type DayOfWeek,
   type DevCollectionStorageStat,
+  type DeveloperApiTokenSummary,
+  type DeveloperPermission,
   type DevPlatformTelemetry,
   type DevSchoolGroupsOverview,
   type DevSchoolGroupSummary,
@@ -206,20 +230,29 @@ import {
   DEFAULT_STATUTORY_RATE_SCHEDULES,
   PERIOD_TIMES,
   selectActiveStatutorySchedule,
+  type ActiveSessionRecord,
   type DatabaseState,
+  type DeveloperApiTokenRecord,
+  type PendingTenantVerification,
   type StoredTenantUser,
 } from './seed.ts';
 import { upgradeExistingStRaphaelIfNeeded } from './seedStRaphael.ts';
 import { distributeStRaphaelIntoThreeTenantsIfNeeded } from './seedThreeTenants.ts';
 import { distributeIntoTwelveSchoolsIfNeeded } from './seedTwelveTenants.ts';
 import {
+  ALL_DEVELOPER_PERMISSIONS,
+  assertNonProductionSeeding,
   DEVELOPER_EMAIL,
+  generateDeveloperApiToken,
   generateOneTimePassword,
+  hashDeveloperApiToken,
   hashPassword,
+  isDeveloperRole,
   resolveDeveloperBootstrapPassword,
   isSessionSecretConfigured,
   verifyPassword,
 } from './middleware/adminAuth.ts';
+import { sendTransactionalEmail } from './lib/email.ts';
 import { isSmsProviderConfigured, sendSms, SmsNotConfiguredError } from './lib/sms.ts';
 import { solveTimetable, type SolverDay, type SolverPlacement } from './lib/timetableSolver.ts';
 import {
@@ -365,6 +398,61 @@ export class ConflictError extends Error {
   }
 }
 
+const LEGACY_SEED_USER_ID_PREFIXES = [
+  'usr-platform-dev',
+  'usr-platform-super',
+  'usr-oak-',
+  'usr-west-',
+  'usr-sj-',
+  'usr-straph-',
+  'usr-hor-',
+  'usr-lak-',
+  'usr-hig-',
+  'usr-nye-',
+  'usr-rif-',
+  'usr-mac-',
+  'usr-thi-',
+  'usr-kis-',
+] as const;
+
+const LEGACY_SEED_EMAILS = new Set<string>([
+  'developer@elimunest.platform',
+  'super.admin@elimunest.platform',
+]);
+
+export function isLegacySeedUser(user: Pick<StoredTenantUser, 'id' | 'email'>): boolean {
+  const cleanId = (user.id || '').trim();
+  const cleanEmail = (user.email || '').trim().toLowerCase();
+  if (LEGACY_SEED_EMAILS.has(cleanEmail)) return true;
+  return LEGACY_SEED_USER_ID_PREFIXES.some((prefix) => cleanId.startsWith(prefix));
+}
+
+/**
+ * One-time security migration: flags every existing account originating from the
+ * hardcoded seeders or bundled snapshots with mustChangePassword=true and bumps
+ * tokenVersion so any prior sessions are immediately invalidated.
+ */
+export function migrateFlagLegacySeedAccounts(state: DatabaseState): number {
+  if (state.securityMigrations?.flaggedSeedAccountsV1) {
+    return 0;
+  }
+  let flaggedCount = 0;
+  for (const user of state.users || []) {
+    if (isLegacySeedUser(user)) {
+      user.mustChangePassword = true;
+      user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+      flaggedCount += 1;
+    }
+  }
+  state.securityMigrations = {
+    ...(state.securityMigrations || {}),
+    flaggedSeedAccountsV1: true,
+    flaggedSeedAccountsV1At: new Date().toISOString(),
+    flaggedSeedAccountsCount: flaggedCount,
+  };
+  return flaggedCount;
+}
+
 export class TenantStore {
   private state: DatabaseState;
   private onBroadcast?: (tenantId: string, eventType: string, payload: unknown) => void;
@@ -394,19 +482,22 @@ export class TenantStore {
   }
 
   private async initializeFreshDatabase(): Promise<void> {
-    const isProd = process.env.NODE_ENV === 'production';
-    const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
-    const { state, devCredentials } = await createSeedDatabase({ empty: isProd || isTest });
+    const isDev = process.env.NODE_ENV === 'development';
+    if (process.env.NODE_ENV === 'production' && !isDev) {
+      const { state } = await createSeedDatabase({ empty: true });
+      if (this.state.tenants.length === 0 && this.state.users.length === 0) {
+        this.state = state;
+      }
+      return;
+    }
+    const { state, devCredentials } = await createSeedDatabase({ empty: !isDev });
     // Only apply if no data was loaded in the meantime
     if (this.state.tenants.length === 0 && this.state.users.length === 0) {
       this.state = state;
-      if (!isProd && !isTest) {
+      if (isDev) {
         this.persist(state);
         if (devCredentials.length > 0) {
-          console.log('[elimuNest] Seeded development demo accounts (deterministic dev passwords):');
-          for (const cred of devCredentials) {
-            console.log(`  - ${cred.role.padEnd(28)} | ${cred.email} | ${cred.password}`);
-          }
+          console.log('[elimuNest] Seeded development demo accounts (one-time passwords; rotation required on first login).');
         }
       }
     }
@@ -423,6 +514,7 @@ export class TenantStore {
   }
 
   private developerEnsurePromise: Promise<void> | null = null;
+  private lastBootstrappedDevCredential: { email: string; password: string } | null = null;
 
   async ensureHydrated(): Promise<void> {
     await this.hydrateFromKvIfConfigured();
@@ -430,30 +522,39 @@ export class TenantStore {
   }
 
   /**
-   * Creates developer@elimunest.platform if missing.
-   * Never overwrites an already-activated developer password (mustChangePassword === false).
-   * If the account still has mustChangePassword === true and DEVELOPER_BOOTSTRAP_PASSWORD is set,
-   * syncs its initial password to that configured value so local/hosting recovery works cleanly.
+   * Ensures a Developer account exists in development/test or when DEVELOPER_BOOTSTRAP_PASSWORD
+   * is explicitly provided via environment variables.
+   * In production without DEVELOPER_BOOTSTRAP_PASSWORD, fails closed and leaves setup for
+   * the one-time FIRST_RUN_SETUP_TOKEN endpoint (/api/auth/setup-admin).
+   * Never prints passwords to production logs or falls back to hardcoded credentials.
    */
   private async ensureDeveloperAccount(): Promise<void> {
     if (!this.developerEnsurePromise) {
       this.developerEnsurePromise = (async () => {
         const existing = (this.state.users || []).find(
-          (u) => u.email.toLowerCase() === DEVELOPER_EMAIL
+          (u) => u.email.toLowerCase() === DEVELOPER_EMAIL || u.role === 'Developer'
         );
-        const { password, fromEnv } = resolveDeveloperBootstrapPassword();
+        const resolved = resolveDeveloperBootstrapPassword();
         const isProd = process.env.NODE_ENV === 'production';
         if (existing) {
-          if (existing.mustChangePassword && fromEnv) {
-            const matches = await verifyPassword(password, existing.passwordHash);
+          if (existing.mustChangePassword && resolved?.fromEnv) {
+            const matches = await verifyPassword(resolved.password, existing.passwordHash);
             if (!matches) {
-              existing.passwordHash = await hashPassword(password);
+              existing.passwordHash = await hashPassword(resolved.password);
+              existing.tokenVersion = (existing.tokenVersion ?? 0) + 1;
               this.persist();
-              console.log(
-                `[elimuNest] Synced unactivated ${DEVELOPER_EMAIL} password from DEVELOPER_BOOTSTRAP_PASSWORD.`
-              );
+              if (!isProd) {
+                console.log(
+                  `[elimuNest] Synced unactivated ${existing.email} password from DEVELOPER_BOOTSTRAP_PASSWORD.`
+                );
+              }
             }
           }
+          return;
+        }
+        if (!resolved) {
+          // Production with no DEVELOPER_BOOTSTRAP_PASSWORD and no Developer account yet:
+          // require FIRST_RUN_SETUP_TOKEN claim via /api/auth/setup-admin.
           return;
         }
         this.state.users.push({
@@ -463,21 +564,25 @@ export class TenantStore {
           email: DEVELOPER_EMAIL,
           phone: '',
           role: 'Developer',
-          passwordHash: await hashPassword(password),
+          passwordHash: await hashPassword(resolved.password),
           status: 'Active',
-          mustChangePassword: isProd,
+          mustChangePassword: true,
           tokenVersion: 0,
           allowedModules: [...DEFAULT_ROLE_MODULES.Developer],
           createdAt: new Date().toISOString(),
         });
+        this.lastBootstrappedDevCredential = {
+          email: DEVELOPER_EMAIL,
+          password: resolved.password,
+        };
         this.persist();
-        console.log(
-          fromEnv
-            ? `[elimuNest] Created ${DEVELOPER_EMAIL} with the password from DEVELOPER_BOOTSTRAP_PASSWORD.`
-            : isProd
-            ? `[elimuNest] Created ${DEVELOPER_EMAIL} with one-time password: ${password} (change required on first login). Set DEVELOPER_BOOTSTRAP_PASSWORD to choose your own.`
-            : `[elimuNest] Created ${DEVELOPER_EMAIL} with default dev password: ${password}.`
-        );
+        if (!isProd && process.env.NODE_ENV === 'development') {
+          console.log(
+            resolved.fromEnv
+              ? `[elimuNest] Bootstrapped ${DEVELOPER_EMAIL} from DEVELOPER_BOOTSTRAP_PASSWORD (password rotation required on first login).`
+              : `[elimuNest] Bootstrapped development ${DEVELOPER_EMAIL} with generated one-time password.`
+          );
+        }
       })();
     }
     await this.developerEnsurePromise;
@@ -541,7 +646,8 @@ export class TenantStore {
                   })
                 );
 
-                const assembled = reassembleDatabaseState(platform, tenantSlices);
+                const assembledRaw = reassembleDatabaseState(platform, tenantSlices);
+                const assembled = decryptSensitiveStateFromStorage(assembledRaw);
                 const { state: migrated } = this.migrateAndNormalizeState(assembled, false);
                 this.lastKvPartitionHashes.clear();
                 this.lastKvPartitionHashes.set('platform', manifest.platformSha256 || '');
@@ -561,7 +667,7 @@ export class TenantStore {
           // 2. Fallback: read legacy v1 single-key KV snapshot and upgrade to partitioned v2
           const legacyRaw = await this.kvGetRaw(kv, KV_STATE_KEY);
           if (legacyRaw) {
-            const parsed = JSON.parse(legacyRaw) as DatabaseState;
+            const parsed = decryptSensitiveStateFromStorage(JSON.parse(legacyRaw) as DatabaseState);
             if (
               parsed &&
               Array.isArray(parsed.tenants) &&
@@ -599,7 +705,8 @@ export class TenantStore {
     const kv = resolveKvConfig();
     if (!kv) return;
     try {
-      const { platform, tenants } = partitionDatabaseState(nextState);
+      const protectedState = encryptSensitiveStateForStorage(nextState);
+      const { platform, tenants } = partitionDatabaseState(protectedState);
       const encodedPlatform = encodePartitionForKv(platform);
       const uploadTasks: Promise<boolean>[] = [];
       let anyChanged = false;
@@ -677,12 +784,15 @@ export class TenantStore {
     if (process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST)) {
       return null;
     }
+    if (process.env.NODE_ENV === 'production' && !isFieldEncryptionConfigured()) {
+      return null;
+    }
     try {
       const candidateFiles = [DB_FILE, LEGACY_DB_FILE].filter(Boolean);
       const sourceFile = candidateFiles.find((filePath) => fs.existsSync(filePath)) || null;
       if (sourceFile) {
         const raw = fs.readFileSync(sourceFile, 'utf-8');
-        const parsed = JSON.parse(raw) as DatabaseState;
+        const parsed = decryptSensitiveStateFromStorage(JSON.parse(raw) as DatabaseState);
         if (parsed && Array.isArray(parsed.tenants)) {
           const { state: migrated, dirty } = this.migrateAndNormalizeState(
             parsed,
@@ -695,20 +805,23 @@ export class TenantStore {
         }
       }
 
-      // Fresh environment (e.g., Vercel serverless cold start or fresh GitHub clone):
-      // hydrate all partitioned tenants from bundled seed-snapshots/ so zero tenants are lost.
-      const snapshotDir = resolveSnapshotDir();
-      if (snapshotDir) {
-        const loadedSnapshot = readSnapshotsFromDirectory(snapshotDir);
-        if (loadedSnapshot && loadedSnapshot.state.tenants.length > 0) {
-          const { state: migrated, dirty } = this.migrateAndNormalizeState(loadedSnapshot.state, false);
-          if (!process.env.VERCEL || dirty) {
-            this.writeDiskOnly(migrated);
+      // Snapshot hydration from bundled seed-snapshots/ is strictly restricted to NODE_ENV=development.
+      if (process.env.NODE_ENV === 'development') {
+        const snapshotDir = resolveSnapshotDir();
+        if (snapshotDir) {
+          const loadedSnapshot = readSnapshotsFromDirectory(snapshotDir);
+          if (loadedSnapshot && loadedSnapshot.state.tenants.length > 0) {
+            const { state: migrated, dirty } = this.migrateAndNormalizeState(loadedSnapshot.state, false);
+            if (dirty) {
+              this.writeDiskOnly(migrated);
+            } else {
+              this.writeDiskOnly(migrated);
+            }
+            console.log(
+              `[elimuNest] Hydrated ${migrated.tenants.length} development tenants from local snapshot (${snapshotDir}).`
+            );
+            return migrated;
           }
-          console.log(
-            `[elimuNest] Hydrated ${migrated.tenants.length} tenants (${migrated.students.length} students) from partitioned snapshot (${snapshotDir}).`
-          );
-          return migrated;
         }
       }
     } catch (err) {
@@ -1318,6 +1431,18 @@ export class TenantStore {
             parsed.whatsappDispatches = [];
             dirty = true;
           }
+          if (!Array.isArray(parsed.activeSessions)) {
+            parsed.activeSessions = [];
+            dirty = true;
+          }
+          if (!Array.isArray(parsed.developerApiTokens)) {
+            parsed.developerApiTokens = [];
+            dirty = true;
+          }
+          if (!Array.isArray(parsed.pendingTenantVerifications)) {
+            parsed.pendingTenantVerifications = [];
+            dirty = true;
+          }
           if ('mpesaSecrets' in (parsed as unknown as Record<string, unknown>)) {
             delete (parsed as unknown as Record<string, unknown>).mpesaSecrets;
             dirty = true;
@@ -1802,34 +1927,42 @@ export class TenantStore {
       }
     }
 
-    if (
-      upgradeExistingStRaphaelIfNeeded(parsed, {
+    if (process.env.NODE_ENV === 'development') {
+      if (
+        upgradeExistingStRaphaelIfNeeded(parsed, {
+          statutorySchedules: parsed.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES,
+          computeStatutoryDeductions,
+        })
+      ) {
+        dirty = true;
+      }
+
+      const threeTenantsRes = distributeStRaphaelIntoThreeTenantsIfNeeded(parsed, {
+        periodTimes: PERIOD_TIMES,
         statutorySchedules: parsed.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES,
         computeStatutoryDeductions,
-      })
-    ) {
-      dirty = true;
+        hashWebhook: (secret: string) => this.hashWebhookSecret(secret),
+        mustChangePassword: true,
+      });
+      if (threeTenantsRes.changed) {
+        dirty = true;
+      }
+
+      const twelveTenantsRes = distributeIntoTwelveSchoolsIfNeeded(parsed, {
+        periodTimes: PERIOD_TIMES,
+        statutorySchedules: parsed.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES,
+        computeStatutoryDeductions,
+        hashWebhook: (secret: string) => this.hashWebhookSecret(secret),
+        mustChangePassword: true,
+      });
+      if (twelveTenantsRes.changed) {
+        dirty = true;
+      }
     }
 
-    const threeTenantsRes = distributeStRaphaelIntoThreeTenantsIfNeeded(parsed, {
-      periodTimes: PERIOD_TIMES,
-      statutorySchedules: parsed.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES,
-      computeStatutoryDeductions,
-      hashWebhook: (secret: string) => this.hashWebhookSecret(secret),
-      mustChangePassword: process.env.NODE_ENV === 'production',
-    });
-    if (threeTenantsRes.changed) {
-      dirty = true;
-    }
-
-    const twelveTenantsRes = distributeIntoTwelveSchoolsIfNeeded(parsed, {
-      periodTimes: PERIOD_TIMES,
-      statutorySchedules: parsed.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES,
-      computeStatutoryDeductions,
-      hashWebhook: (secret: string) => this.hashWebhookSecret(secret),
-      mustChangePassword: process.env.NODE_ENV === 'production',
-    });
-    if (twelveTenantsRes.changed) {
+    // Security migration: flag every legacy seed/snapshot user with mustChangePassword=true
+    // and increment tokenVersion to immediately invalidate any previously issued sessions.
+    if (migrateFlagLegacySeedAccounts(parsed) > 0 || !parsed.securityMigrations?.flaggedSeedAccountsV1) {
       dirty = true;
     }
 
@@ -1841,10 +1974,16 @@ export class TenantStore {
       return;
     }
     if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
     }
+    const protectedState = encryptSensitiveStateForStorage(nextState);
     const tmpFile = `${DB_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(nextState), 'utf-8');
+    fs.writeFileSync(tmpFile, JSON.stringify(protectedState), { encoding: 'utf-8', mode: 0o600 });
+    try {
+      fs.chmodSync(tmpFile, 0o600);
+    } catch {
+      // Ignore chmod on non-POSIX filesystems
+    }
     fs.renameSync(tmpFile, DB_FILE);
   }
 
@@ -1893,6 +2032,7 @@ export class TenantStore {
     this.loginAttempts.clear();
     this.resetRequestsByEmail.clear();
     this.resetRequestsByIp.clear();
+    this.lastBootstrappedDevCredential = null;
     const { state, devCredentials } = await createSeedDatabase({
       empty: Boolean(options?.empty),
       includeLargeTenants: options?.includeLargeTenants,
@@ -1900,7 +2040,125 @@ export class TenantStore {
     this.state = state;
     this.developerEnsurePromise = null;
     await this.ensureDeveloperAccount();
+    const bootstrappedDevCred = this.lastBootstrappedDevCredential as {
+      email: string;
+      password: string;
+    } | null;
+    if (
+      bootstrappedDevCred &&
+      !devCredentials.some(
+        (c) => c.email.toLowerCase() === bootstrappedDevCred.email.toLowerCase()
+      )
+    ) {
+      devCredentials.push({
+        email: bootstrappedDevCred.email,
+        role: 'Developer',
+        password: bootstrappedDevCred.password,
+      });
+    }
     return { devCredentials };
+  }
+
+  isFirstRunSetupRequired(): boolean {
+    return !(this.state.users || []).some((u) => u.role === 'Developer');
+  }
+
+  async setupFirstProductionAdmin(input: {
+    setupToken: string;
+    fullName: string;
+    email: string;
+    password: string;
+  }): Promise<{ user: TenantUser }> {
+    const configuredToken = (process.env.FIRST_RUN_SETUP_TOKEN || '').trim();
+    if (!configuredToken || configuredToken.length < 24) {
+      throw new ConflictError(
+        'First-run admin setup is disabled because FIRST_RUN_SETUP_TOKEN is not configured (minimum 24 characters).',
+        503
+      );
+    }
+
+    const providedBuf = createHash('sha256').update((input.setupToken || '').trim()).digest();
+    const expectedBuf = createHash('sha256').update(configuredToken).digest();
+    if (!timingSafeEqual(providedBuf, expectedBuf)) {
+      throw new ConflictError('Invalid first-run setup token.', 403);
+    }
+
+    if ((this.state.users || []).some((u) => u.role === 'Developer')) {
+      throw new ConflictError(
+        'Initial platform administrator has already been configured. One-time setup is locked.',
+        409
+      );
+    }
+
+    const fullName = (input.fullName || '').trim();
+    const email = (input.email || '').trim().toLowerCase();
+    const password = input.password || '';
+    if (fullName.length < 2) {
+      throw new ConflictError('Administrator full name must be at least 2 characters.', 400);
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new ConflictError('Provide a valid administrator email address.', 400);
+    }
+    this.assertStrongPassword(password);
+
+    if ((this.state.users || []).some((u) => u.email.toLowerCase() === email)) {
+      throw new ConflictError('An account with this email already exists.', 409);
+    }
+
+    const now = new Date().toISOString();
+    const created: StoredTenantUser = {
+      id: `usr-platform-dev-${randomUUID().slice(0, 8)}`,
+      tenantId: 'platform',
+      fullName,
+      email,
+      phone: '',
+      role: 'Developer',
+      passwordHash: await hashPassword(password),
+      status: 'Active',
+      mustChangePassword: false,
+      tokenVersion: 0,
+      allowedModules: [...DEFAULT_ROLE_MODULES.Developer],
+      createdAt: now,
+    };
+
+    this.state.users.push(created);
+    this.state.securityMigrations = {
+      ...this.state.securityMigrations,
+      flaggedSeedAccountsV1: true,
+      adminSetupCompletedAt: now,
+    };
+    this.appendAdminAuditLog({
+      id: `audit-${randomUUID().slice(0, 8)}`,
+      timestamp: now,
+      tenantId: 'platform',
+      tenantName: 'elimuNest Platform Control',
+      action: 'ADMIN_SETUP',
+      actorEmail: created.email,
+      actorRole: created.role,
+      summary: `Initial platform Developer administrator (${created.email}) claimed via one-time FIRST_RUN_SETUP_TOKEN.`,
+    });
+    this.persist();
+    return { user: this.toPublicUser(created) };
+  }
+
+  runLegacySeedAccountMigration(): number {
+    const updated = migrateFlagLegacySeedAccounts(this.state);
+    if (updated > 0) {
+      this.persist();
+    }
+    return updated;
+  }
+
+  hydrateDevSnapshotsForTesting(snapshotDir: string): { tenantsLoaded: number } {
+    assertNonProductionSeeding('hydrateDevSnapshotsForTesting');
+    const loaded = readSnapshotsFromDirectory(snapshotDir);
+    if (!loaded) {
+      throw new ConflictError('Snapshot directory or manifest not found.', 404);
+    }
+    const { state: migrated } = this.migrateAndNormalizeState(loaded.state, true);
+    this.state = migrated;
+    this.persist(migrated);
+    return { tenantsLoaded: migrated.tenants.length };
   }
 
   exportDatabaseState(): { exportedAt: string; fileName: string; state: DatabaseState } {
@@ -2571,12 +2829,219 @@ export class TenantStore {
     )?.id;
   }
 
-  /** Invalidates every outstanding session token for a user (used by logout). */
-  revokeUserSessions(userId: string): void {
-    const stored = (this.state.users || []).find((u) => u.id === userId);
-    if (!stored) return;
-    stored.tokenVersion = (stored.tokenVersion ?? 0) + 1;
+  registerSessionRecord(record: ActiveSessionRecord): void {
+    if (!Array.isArray(this.state.activeSessions)) {
+      this.state.activeSessions = [];
+    }
+    const nowMs = Date.now();
+    // Prune sessions expired/revoked more than 7 days ago to keep persistence compact
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+    this.state.activeSessions = this.state.activeSessions.filter((s) => {
+      const expMs = Date.parse(s.expiresAt);
+      if (Number.isFinite(expMs) && expMs + sevenDaysMs < nowMs) return false;
+      if (s.revokedAt) {
+        const revMs = Date.parse(s.revokedAt);
+        if (Number.isFinite(revMs) && revMs + sevenDaysMs < nowMs) return false;
+      }
+      return true;
+    });
+    this.state.activeSessions.unshift(record);
+    if (this.state.activeSessions.length > 500) {
+      this.state.activeSessions = this.state.activeSessions.slice(0, 500);
+    }
     this.persist();
+  }
+
+  getSessionStatus(
+    sid: string
+  ): { active: boolean; revokedAt?: string; expiresAt?: string } | null {
+    const rec = (this.state.activeSessions || []).find((s) => s.sid === sid);
+    if (!rec) return null;
+    const isExpired = Date.parse(rec.expiresAt) <= Date.now();
+    return {
+      active: !rec.revokedAt && !isExpired,
+      revokedAt: rec.revokedAt,
+      expiresAt: rec.expiresAt,
+    };
+  }
+
+  revokeSessionById(sid: string): boolean {
+    if (!sid || !Array.isArray(this.state.activeSessions)) return false;
+    const rec = this.state.activeSessions.find((s) => s.sid === sid);
+    if (!rec || rec.revokedAt) return false;
+    rec.revokedAt = new Date().toISOString();
+    this.persist();
+    return true;
+  }
+
+  /** Invalidates every outstanding session token for a user across all devices. */
+  revokeUserSessions(userId: string): number {
+    const stored = (this.state.users || []).find((u) => u.id === userId);
+    if (!stored) return 0;
+    stored.tokenVersion = (stored.tokenVersion ?? 0) + 1;
+    const now = new Date().toISOString();
+    let revokedCount = 0;
+    for (const s of this.state.activeSessions || []) {
+      if (s.userId === userId && !s.revokedAt) {
+        s.revokedAt = now;
+        revokedCount += 1;
+      }
+    }
+    this.persist();
+    return revokedCount;
+  }
+
+  private toApiTokenSummary(record: DeveloperApiTokenRecord): DeveloperApiTokenSummary {
+    return {
+      id: record.id,
+      name: record.name,
+      prefix: record.prefix,
+      scopes: [...record.scopes],
+      createdByUserId: record.createdByUserId,
+      createdByEmail: record.createdByEmail,
+      createdAt: record.createdAt,
+      expiresAt: record.expiresAt,
+      revokedAt: record.revokedAt,
+      lastUsedAt: record.lastUsedAt,
+    };
+  }
+
+  listDeveloperApiTokens(): DeveloperApiTokenSummary[] {
+    return (this.state.developerApiTokens || []).map((t) => this.toApiTokenSummary(t));
+  }
+
+  createDeveloperApiToken(
+    actor: TenantUser,
+    input: { name: string; scopes: DeveloperPermission[]; ttlDays?: number }
+  ): {
+    apiToken: DeveloperApiTokenSummary;
+    plaintextToken: string;
+    auditEntry: AdminAuditEntry;
+  } {
+    if (!isDeveloperRole(actor.role)) {
+      throw new ConflictError('Forbidden: Only Developer accounts can issue API tokens.', 403);
+    }
+    const cleanName = (input.name || '').trim();
+    if (cleanName.length < 2 || cleanName.length > 80) {
+      throw new ConflictError('Token name must be between 2 and 80 characters.', 400);
+    }
+    const validScopes = new Set<DeveloperPermission>(ALL_DEVELOPER_PERMISSIONS);
+    const scopes = Array.from(
+      new Set((input.scopes || []).filter((s): s is DeveloperPermission => validScopes.has(s)))
+    );
+    if (scopes.length === 0) {
+      throw new ConflictError('Select at least one developer permission scope.', 400);
+    }
+    const ttlDays = Math.max(1, Math.min(365, Math.round(Number(input.ttlDays || 30))));
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + ttlDays * 24 * 60 * 60 * 1000).toISOString();
+    const generated = generateDeveloperApiToken();
+
+    const record: DeveloperApiTokenRecord = {
+      id: `devtok-${randomUUID().slice(0, 8)}`,
+      name: cleanName,
+      prefix: generated.prefix,
+      tokenHash: generated.tokenHash,
+      scopes,
+      createdByUserId: actor.id,
+      createdByEmail: actor.email,
+      createdAt: now.toISOString(),
+      expiresAt,
+    };
+
+    if (!Array.isArray(this.state.developerApiTokens)) {
+      this.state.developerApiTokens = [];
+    }
+    this.state.developerApiTokens.unshift(record);
+    if (this.state.developerApiTokens.length > 100) {
+      this.state.developerApiTokens = this.state.developerApiTokens.slice(0, 100);
+    }
+
+    const auditEntry: AdminAuditEntry = {
+      id: `audit-${randomUUID().slice(0, 8)}`,
+      timestamp: now.toISOString(),
+      actorRole: actor.role,
+      actorEmail: actor.email,
+      action: 'CREATE_DEV_API_TOKEN',
+      tenantId: 'platform',
+      tenantName: 'elimuNest Platform Control',
+      summary: `Issued scoped Developer API token "${cleanName}" (${generated.prefix}..., scopes: ${scopes.join(', ')}, expires ${expiresAt.slice(0, 10)}).`,
+    };
+    this.appendAdminAuditLog(auditEntry);
+
+    return {
+      apiToken: this.toApiTokenSummary(record),
+      plaintextToken: generated.plaintextToken,
+      auditEntry,
+    };
+  }
+
+  revokeDeveloperApiToken(
+    actor: TenantUser,
+    tokenId: string
+  ): { apiToken: DeveloperApiTokenSummary; auditEntry: AdminAuditEntry } {
+    if (!isDeveloperRole(actor.role)) {
+      throw new ConflictError('Forbidden: Only Developer accounts can revoke API tokens.', 403);
+    }
+    const record = (this.state.developerApiTokens || []).find((t) => t.id === tokenId);
+    if (!record) {
+      throw new ConflictError('Developer API token not found.', 404);
+    }
+    if (!record.revokedAt) {
+      record.revokedAt = new Date().toISOString();
+    }
+    const auditEntry: AdminAuditEntry = {
+      id: `audit-${randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+      actorRole: actor.role,
+      actorEmail: actor.email,
+      action: 'REVOKE_DEV_API_TOKEN',
+      tenantId: 'platform',
+      tenantName: 'elimuNest Platform Control',
+      summary: `Revoked Developer API token "${record.name}" (${record.prefix}...).`,
+    };
+    this.appendAdminAuditLog(auditEntry);
+    return {
+      apiToken: this.toApiTokenSummary(record),
+      auditEntry,
+    };
+  }
+
+  resolveDeveloperApiToken(
+    rawToken: string
+  ): { user: TenantUser; scopes: DeveloperPermission[]; tokenId: string } | null {
+    const clean = (rawToken || '').trim();
+    if (!clean) return null;
+    const incomingDigest = Buffer.from(hashDeveloperApiToken(clean), 'hex');
+    const tokens = this.state.developerApiTokens || [];
+    for (const rec of tokens) {
+      if (!rec.tokenHash) continue;
+      let storedDigest: Buffer;
+      try {
+        storedDigest = Buffer.from(rec.tokenHash, 'hex');
+      } catch {
+        continue;
+      }
+      if (
+        storedDigest.length === incomingDigest.length &&
+        timingSafeEqual(storedDigest, incomingDigest)
+      ) {
+        if (rec.revokedAt) return null;
+        if (Date.parse(rec.expiresAt) <= Date.now()) return null;
+        const user = this.getUserById(rec.createdByUserId);
+        if (!user || user.status !== 'Active' || !isDeveloperRole(user.role)) {
+          return null;
+        }
+        rec.lastUsedAt = new Date().toISOString();
+        this.persist();
+        return {
+          user,
+          scopes: [...rec.scopes],
+          tokenId: rec.id,
+        };
+      }
+    }
+    return null;
   }
 
   /** Resolves the faculty-roster profile for a logged-in teacher by school email. */
@@ -2631,7 +3096,9 @@ export class TenantStore {
       (v) => v.tenantId === tenantId && !v.voided
     );
     const allMpesa = (this.state.mpesaTransactions || []).filter((m) => m.tenantId === tenantId);
-    const allExpenses = this.state.expenses.filter((e) => e.tenantId === tenantId && !e.voided);
+    const allExpenses = this.state.expenses
+      .filter((e) => e.tenantId === tenantId && !e.voided)
+      .map((e) => this.sanitizeExpenseForClient(e));
     const allEtims = (this.state.etimsChecks || []).filter((e) => e.tenantId === tenantId && !e.voided);
     const allRecon = (this.state.reconciliationLines || []).filter((r) => r.tenantId === tenantId && !r.voided);
     const allPayroll = (this.state.payrollEntries || []).filter((p) => p.tenantId === tenantId && !p.voided);
@@ -2706,6 +3173,9 @@ export class TenantStore {
       return registered.includes(item.subject);
     };
 
+    const effectiveRole: UserRole = authUser?.role || 'Admin';
+    const safeTenant = sanitizeTenantForRole(tenant, effectiveRole, authUser?.email);
+
     if (authUser?.role === 'Student') {
       const ownStudent = allStudents.find(
         (s) =>
@@ -2720,11 +3190,11 @@ export class TenantStore {
       const canReadAcademics = getModuleAccessLevel(authUser, 'academics') !== 'none';
 
       return {
-        tenant,
-        tenants: [tenant],
+        tenant: safeTenant,
+        tenants: [safeTenant],
         academicYears: allYears,
         academicTerms: allTerms,
-        students: linked,
+        students: linked.map(sanitizeStudentForPortal),
         archivedStudentsCount: 0,
         lifecycleAuditLogs: [],
         admissions: [],
@@ -2815,11 +3285,11 @@ export class TenantStore {
       const canReadAcademics = getModuleAccessLevel(authUser, 'academics') !== 'none';
 
       return {
-        tenant,
-        tenants: [tenant],
+        tenant: safeTenant,
+        tenants: [safeTenant],
         academicYears: allYears,
         academicTerms: allTerms,
-        students: linkedStudents,
+        students: linkedStudents.map(sanitizeStudentForPortal),
         archivedStudentsCount: 0,
         lifecycleAuditLogs: [],
         admissions: [],
@@ -2914,9 +3384,12 @@ export class TenantStore {
             item.createdByUserId === authUser.id
         );
 
+      const canFinanceWorkspace = canRoleAccessFinanceWorkspace(authUser.role);
+      const allowFinanceRead = canReadFees && canFinanceWorkspace;
+
       return {
-        tenant,
-        tenants: [tenant],
+        tenant: safeTenant,
+        tenants: [safeTenant],
         academicYears: allYears,
         academicTerms: allTerms,
         students: canReadAdmissions ? allStudents : teacherStudents,
@@ -2950,25 +3423,23 @@ export class TenantStore {
         examCycles: allExamCycles,
         examResults: allExamResults.filter((r) => teacherStudentIds.has(r.studentId)),
         progressiveReports: allProgressiveReports.filter((p) => teacherStudentIds.has(p.studentId)),
-        feeStructures: canReadFees ? allFeeStructures : [],
-        invoices: canReadFees ? allInvoices : [],
-        creditNotes: canReadFees ? allCreditNotes : [],
-        feeWaivers: canReadFees ? allFeeWaivers : [],
-        independentVotelines: canReadFees ? allVotelines : [],
-        mpesaTransactions: canReadFees ? allMpesa : [],
-        expenses: canReadFees ? allExpenses : [],
-        etimsChecks: canReadFees ? allEtims : [],
-        reconciliationLines: canReadFees ? allRecon : [],
-        payrollEntries: canReadFees ? allPayroll : [],
-        budgets: canReadFees ? allBudgets : [],
-        approvalRecords: canReadFees ? allApprovals : [],
-        ...(canReadFees ? { statutoryRateSchedules } : {}),
+        feeStructures: [],
+        invoices: [],
+        creditNotes: [],
+        feeWaivers: [],
+        independentVotelines: [],
+        mpesaTransactions: [],
+        expenses: [],
+        etimsChecks: [],
+        reconciliationLines: [],
+        payrollEntries: [],
+        budgets: [],
+        approvalRecords: [],
+        ...(allowFinanceRead ? { statutoryRateSchedules } : {}),
         announcements: allAnnouncements,
         messages: allMessages,
         whatsappDispatches: [],
-        notifications: canReadFees
-          ? allNotifications
-          : allNotifications.filter((n) => n.category !== 'fee'),
+        notifications: allNotifications.filter((n) => n.category !== 'fee'),
         schemesOfWork: canReadAcademics
           ? allSchemes
               .filter((s) => isOwnAcademicItem(s) || s.status === 'Approved')
@@ -2996,9 +3467,10 @@ export class TenantStore {
       const canReadAttendance = getModuleAccessLevel(authUser, 'attendance') !== 'none';
       const canReadTimetable = getModuleAccessLevel(authUser, 'timetable') !== 'none';
       const canReadAcademics = getModuleAccessLevel(authUser, 'academics') !== 'none';
+      const allowPayroll = canRoleAccessPayroll(authUser.role);
       return {
-        tenant,
-        tenants: [tenant],
+        tenant: safeTenant,
+        tenants: [safeTenant],
         academicYears: allYears,
         academicTerms: allTerms,
         students: allStudents,
@@ -3019,17 +3491,17 @@ export class TenantStore {
         creditNotes: allCreditNotes,
         feeWaivers: allFeeWaivers,
         independentVotelines: allVotelines,
-        mpesaTransactions: allMpesa,
+        mpesaTransactions: allowPayroll ? allMpesa : [],
         expenses: allExpenses,
         etimsChecks: allEtims,
         reconciliationLines: allRecon,
-        payrollEntries: allPayroll,
+        payrollEntries: allowPayroll ? allPayroll : [],
         budgets: allBudgets,
         approvalRecords: allApprovals,
-        statutoryRateSchedules,
+        ...(allowPayroll ? { statutoryRateSchedules } : {}),
         announcements: allAnnouncements,
         messages: allMessages,
-        whatsappDispatches: allWhatsapp,
+        whatsappDispatches: allowPayroll ? allWhatsapp : [],
         notifications: allNotifications,
         schemesOfWork: canReadAcademics ? allSchemes : [],
         lessonPlans: canReadAcademics ? allLessonPlans : [],
@@ -3039,11 +3511,10 @@ export class TenantStore {
     }
 
     if (authUser?.role === 'Registrar') {
-      const canReadFees = getModuleAccessLevel(authUser, 'fees') !== 'none';
       const canReadAcademics = getModuleAccessLevel(authUser, 'academics') !== 'none';
       return {
-        tenant,
-        tenants: [tenant],
+        tenant: safeTenant,
+        tenants: [safeTenant],
         academicYears: allYears,
         academicTerms: allTerms,
         students: allStudents,
@@ -3059,25 +3530,22 @@ export class TenantStore {
         examCycles: allExamCycles,
         examResults: allExamResults,
         progressiveReports: allProgressiveReports,
-        feeStructures: canReadFees ? allFeeStructures : [],
-        invoices: canReadFees ? allInvoices : [],
-        creditNotes: canReadFees ? allCreditNotes : [],
-        feeWaivers: canReadFees ? allFeeWaivers : [],
-        independentVotelines: canReadFees ? allVotelines : [],
-        mpesaTransactions: canReadFees ? allMpesa : [],
-        expenses: canReadFees ? allExpenses : [],
-        etimsChecks: canReadFees ? allEtims : [],
-        reconciliationLines: canReadFees ? allRecon : [],
-        payrollEntries: canReadFees ? allPayroll : [],
-        budgets: canReadFees ? allBudgets : [],
-        approvalRecords: canReadFees ? allApprovals : [],
-        ...(canReadFees ? { statutoryRateSchedules } : {}),
+        feeStructures: [],
+        invoices: [],
+        creditNotes: [],
+        feeWaivers: [],
+        independentVotelines: [],
+        mpesaTransactions: [],
+        expenses: [],
+        etimsChecks: [],
+        reconciliationLines: [],
+        payrollEntries: [],
+        budgets: [],
+        approvalRecords: [],
         announcements: allAnnouncements,
         messages: allMessages,
-        whatsappDispatches: allWhatsapp,
-        notifications: canReadFees
-          ? allNotifications
-          : allNotifications.filter((n) => n.category !== 'fee'),
+        whatsappDispatches: [],
+        notifications: allNotifications.filter((n) => n.category !== 'fee'),
         schemesOfWork: canReadAcademics ? allSchemes : [],
         lessonPlans: canReadAcademics ? allLessonPlans : [],
         recordsOfWork: canReadAcademics ? allRecordsOfWork : [],
@@ -3085,9 +3553,12 @@ export class TenantStore {
       };
     }
 
+    const canSeeAllTenants = effectiveRole === 'Developer' || effectiveRole === 'Super Admin';
     return {
-      tenant,
-      tenants: this.state.tenants,
+      tenant: safeTenant,
+      tenants: canSeeAllTenants
+        ? this.state.tenants.map((t) => sanitizeTenantForRole(t, effectiveRole, authUser?.email))
+        : [safeTenant],
       academicYears: allYears,
       academicTerms: allTerms,
       students: allStudents,
@@ -3137,6 +3608,7 @@ export class TenantStore {
     currency?: CurrencyCode;
     plan: TenantPlan;
     status?: TenantStatus;
+    createdVia?: 'self-registration' | 'developer' | 'seed';
     learnerCap?: number;
     subscriptionCycle?: SubscriptionCycle;
     renewalDate?: string;
@@ -3228,6 +3700,7 @@ export class TenantStore {
       currency: resolvedCurrency,
       plan: resolvedPlan,
       status: input.status || 'Active',
+      ...(input.createdVia ? { createdVia: input.createdVia } : {}),
       learnerCap: resolvedCap,
       subscriptionCycle: input.subscriptionCycle || 'Annual',
       renewalDate: resolvedExpiresAt.slice(0, 10),
@@ -3628,6 +4101,11 @@ export class TenantStore {
     this.state.independentVotelines = (this.state.independentVotelines || []).filter(
       (v) => v.tenantId !== tenantId
     );
+    this.state.expenses
+      .filter((e) => e.tenantId === tenantId)
+      .forEach((e) => {
+        (e.attachments || []).forEach((att) => deletePrivateUpload(att.storageKey));
+      });
     this.state.expenses = this.state.expenses.filter((e) => e.tenantId !== tenantId);
     this.state.etimsChecks = (this.state.etimsChecks || []).filter((e) => e.tenantId !== tenantId);
     this.state.reconciliationLines = (this.state.reconciliationLines || []).filter(
@@ -3967,20 +4445,31 @@ export class TenantStore {
     return { user: this.toPublicUser(newUser), tenant };
   }
 
-  async registerTenantWithAdmin(input: {
-    schoolName: string;
-    emailDomain: string;
-    location?: string;
-    curriculum?: string;
-    academicYear?: string;
-    currentTerm?: string;
-    currency?: CurrencyCode;
-    plan?: TenantPlan;
-    fullName: string;
-    email: string;
-    password: string;
-    branding?: Partial<TenantBranding>;
-  }): Promise<{ user: TenantUser; tenant: Tenant }> {
+  async registerTenantWithAdmin(
+    input: {
+      schoolName: string;
+      emailDomain?: string;
+      location?: string;
+      curriculum?: string;
+      academicYear?: string;
+      currentTerm?: string;
+      currency?: CurrencyCode;
+      fullName: string;
+      email: string;
+      phone?: string;
+      branding?: Partial<TenantBranding>;
+      appOrigin?: string;
+    }
+  ): Promise<{
+    ok: true;
+    pendingApproval: true;
+    emailVerificationRequired: true;
+    tenantId: string;
+    tenantName: string;
+    status: 'Pending';
+    plan: 'Basic';
+    message: string;
+  }> {
     const schoolName = (input.schoolName || '').trim();
     if (schoolName.length < 2) {
       throw new ConflictError('School name must be at least 2 characters.', 400);
@@ -4013,9 +4502,6 @@ export class TenantStore {
       throw new ConflictError('Administrator full name must be at least 2 characters.', 400);
     }
 
-    const password = input.password || '';
-    this.assertStrongPassword(password);
-
     const rawEmail = (input.email || '').trim().toLowerCase();
     const atIndex = rawEmail.indexOf('@');
     if (atIndex === -1 || atIndex !== rawEmail.lastIndexOf('@')) {
@@ -4040,6 +4526,8 @@ export class TenantStore {
       throw new ConflictError(`An account for "${rawEmail}" already exists.`, 409);
     }
 
+    // Fail closed: public registration ALWAYS starts on lowest tier (Basic) in Pending status.
+    // Premium or Active access requires verified payment or manual Developer approval.
     const tenant = this.createTenant({
       name: schoolName,
       emailDomain: normalizedDomain,
@@ -4047,38 +4535,225 @@ export class TenantStore {
       academicYear: (input.academicYear || '').trim() || '2026–2027',
       currentTerm: (input.currentTerm || '').trim() || 'Term 1',
       currency: input.currency === 'USD' ? 'USD' : 'KES',
-      plan: normalizeTenantPlan(input.plan || 'Premium'),
-      status: 'Active',
+      plan: 'Basic',
+      status: 'Pending',
+      createdVia: 'self-registration',
+      learnerCap: DEFAULT_TIER_LEARNER_CAPS.Basic,
       location: (input.location || '').trim() || 'Nairobi, KE',
+      contactEmail: rawEmail,
+      contactPhone: (input.phone || '').trim() || undefined,
       branding: input.branding,
       grades: [],
       subjects: [],
       rooms: [],
       leadTeacherName: fullName,
       leadTeacherEmail: rawEmail,
+      leadTeacherPhone: (input.phone || '').trim() || undefined,
     });
 
-    const now = new Date().toISOString();
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const expiresIso = new Date(now.getTime() + 24 * 60 * 60_000).toISOString();
+    // Placeholder unguessable hash until admin completes email verification and sets their own password.
+    const lockedPlaceholderSecret = randomBytes(32).toString('hex');
     const adminUser: StoredTenantUser = {
       id: `usr-${randomUUID().slice(0, 8)}`,
       tenantId: tenant.id,
       fullName,
       email: rawEmail,
+      phone: (input.phone || '').trim() || undefined,
       role: 'Admin',
-      passwordHash: await hashPassword(password),
-      status: 'Active',
-      mustChangePassword: false,
+      passwordHash: await hashPassword(lockedPlaceholderSecret),
+      status: 'Disabled',
+      mustChangePassword: true,
       tokenVersion: 0,
       allowedModules: [...DEFAULT_ROLE_MODULES.Admin],
-      createdAt: now,
-      lastLoginAt: now,
+      createdAt: nowIso,
+    };
+
+    const rawVerificationToken = randomBytes(32).toString('base64url');
+    const tokenHash = createHash('sha256').update(rawVerificationToken).digest('hex');
+    const verificationRecord: PendingTenantVerification = {
+      id: `ver-${randomUUID().slice(0, 8)}`,
+      tenantId: tenant.id,
+      adminUserId: adminUser.id,
+      email: rawEmail,
+      tokenHash,
+      expiresAt: expiresIso,
+      createdAt: nowIso,
     };
 
     if (!Array.isArray(this.state.users)) this.state.users = [];
+    if (!Array.isArray(this.state.pendingTenantVerifications)) {
+      this.state.pendingTenantVerifications = [];
+    }
     this.state.users.push(adminUser);
+    this.state.pendingTenantVerifications.push(verificationRecord);
+
+    const baseOrigin =
+      (input.appOrigin || process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
+    const verificationUrl = `${baseOrigin}/?verifyTenantToken=${encodeURIComponent(
+      rawVerificationToken
+    )}`;
+
+    try {
+      await sendTransactionalEmail({
+        to: rawEmail,
+        subject: `Verify your email to set your ${schoolName} admin password`,
+        text: `Welcome to elimuNest.\n\nVerify your institutional email address and set your administrator password for ${schoolName}:\n${verificationUrl}\n\nThis link expires in 24 hours. Your school starts in Pending status on the Basic tier until verified payment or platform approval.`,
+      });
+    } catch (err) {
+      // Roll back unverified tenant/user/verification on email transport failure (fail closed)
+      this.state.tenants = this.state.tenants.filter((t) => t.id !== tenant.id);
+      this.state.users = this.state.users.filter((u) => u.id !== adminUser.id);
+      this.state.pendingTenantVerifications = this.state.pendingTenantVerifications.filter(
+        (v) => v.id !== verificationRecord.id
+      );
+      throw err;
+    }
+
     this.persist();
 
-    return { user: this.toPublicUser(adminUser), tenant };
+    return {
+      ok: true,
+      pendingApproval: true,
+      emailVerificationRequired: true,
+      tenantId: tenant.id,
+      tenantName: tenant.name,
+      status: 'Pending',
+      plan: 'Basic',
+      message:
+        'School registration submitted on the Basic tier (Pending). Check your school email for the verification link to set your password.',
+    };
+  }
+
+  async verifyTenantRegistrationEmail(input: {
+    token: string;
+    password: string;
+  }): Promise<{
+    ok: true;
+    tenantId: string;
+    tenantName: string;
+    status: TenantStatus;
+    emailVerified: true;
+    message: string;
+  }> {
+    const rawToken = (input.token || '').trim();
+    const password = input.password || '';
+    if (!rawToken || rawToken.length < 16) {
+      throw new ConflictError('Invalid or missing email verification token.', 400);
+    }
+    this.assertStrongPassword(password);
+
+    const submittedHash = createHash('sha256').update(rawToken).digest('hex');
+    const submittedBuf = Buffer.from(submittedHash, 'hex');
+
+    const records = this.state.pendingTenantVerifications || [];
+    const matched = records.find((rec) => {
+      if (rec.verifiedAt) return false;
+      const expectedBuf = Buffer.from(rec.tokenHash, 'hex');
+      return expectedBuf.length === submittedBuf.length && timingSafeEqual(expectedBuf, submittedBuf);
+    });
+
+    if (!matched) {
+      throw new ConflictError('Invalid or already used verification link.', 400);
+    }
+    if (Date.now() > Date.parse(matched.expiresAt)) {
+      throw new ConflictError(
+        'Verification link has expired. Register again or contact platform support.',
+        400
+      );
+    }
+
+    const tenant = this.state.tenants.find((t) => t.id === matched.tenantId);
+    const adminUser = (this.state.users || []).find(
+      (u) => u.id === matched.adminUserId && u.tenantId === matched.tenantId
+    );
+    if (!tenant || !adminUser) {
+      throw new ConflictError('Pending school registration no longer exists.', 404);
+    }
+
+    const nowIso = new Date().toISOString();
+    adminUser.passwordHash = await hashPassword(password);
+    adminUser.status = 'Active';
+    adminUser.mustChangePassword = false;
+    adminUser.tokenVersion = (adminUser.tokenVersion ?? 0) + 1;
+    tenant.emailVerifiedAt = nowIso;
+    matched.verifiedAt = nowIso;
+    this.persist();
+
+    return {
+      ok: true,
+      tenantId: tenant.id,
+      tenantName: tenant.name,
+      status: tenant.status || 'Pending',
+      emailVerified: true,
+      message:
+        tenant.status === 'Pending'
+          ? 'Email verified and administrator password set. Your school workspace is awaiting platform approval or verified subscription payment.'
+          : 'Email verified and administrator password set. You can now sign in.',
+    };
+  }
+
+  listSelfRegisteredTenants(): Array<{
+    id: string;
+    name: string;
+    emailDomain: string;
+    status: TenantStatus;
+    plan: TenantPlan;
+    createdAt: string;
+    createdVia: string;
+    emailVerifiedAt?: string;
+    approvedAt?: string;
+    approvedBy?: string;
+    contactEmail?: string;
+  }> {
+    return this.state.tenants
+      .filter((t) => t.createdVia === 'self-registration' || t.status === 'Pending')
+      .map((t) => ({
+        id: t.id,
+        name: t.name,
+        emailDomain: this.resolveTenantEmailDomain(t),
+        status: t.status || 'Active',
+        plan: t.plan,
+        createdAt: t.createdAt,
+        createdVia: t.createdVia || 'unknown',
+        emailVerifiedAt: t.emailVerifiedAt,
+        approvedAt: t.approvedAt,
+        approvedBy: t.approvedBy,
+        contactEmail: t.contactEmail,
+      }));
+  }
+
+  approvePendingTenant(
+    tenantId: string,
+    options: {
+      approvedBy: string;
+      plan?: TenantPlan;
+      notes?: string;
+      allowUnverifiedEmail?: boolean;
+    }
+  ): Tenant {
+    const tenant = this.requireTenant(tenantId);
+    if (!tenant.emailVerifiedAt && !options.allowUnverifiedEmail) {
+      throw new ConflictError(
+        `Cannot approve ${tenant.name} before the administrator completes email verification.`,
+        409
+      );
+    }
+    const targetPlan = options.plan || tenant.plan || 'Basic';
+    tenant.plan = targetPlan;
+    tenant.learnerCap = DEFAULT_TIER_LEARNER_CAPS[targetPlan];
+    tenant.status = 'Active';
+    tenant.approvedAt = new Date().toISOString();
+    tenant.approvedBy = options.approvedBy;
+    tenant.suspensionReason = undefined;
+    tenant.suspendedAt = undefined;
+    tenant.suspendedBy = undefined;
+
+    this.persist();
+    this.syncTenant(tenant.id, 'tenant:approved');
+    return tenant;
   }
 
   async provisionTenantAdminAccount(
@@ -4976,6 +5651,14 @@ export class TenantStore {
         throw new ConflictError('Associated school tenant no longer exists.', 404);
       }
       this.enforceTenantAccessExpiry(tenant);
+      if (tenant.status === 'Pending') {
+        throw new ConflictError(
+          `${tenant.name} registration is pending email verification and platform approval.`,
+          403,
+          'TENANT_PENDING',
+          { tenantName: tenant.name }
+        );
+      }
       if (tenant.status === 'Suspended') {
         throw new ConflictError(
           tenant.suspensionReason ||
@@ -10488,12 +11171,11 @@ export class TenantStore {
     if (input.tenantId) {
       matchedTenant = this.requireTenant(input.tenantId);
       if (
-        paybillInput &&
         matchedTenant.mpesaConfig?.paybillNumber &&
-        matchedTenant.mpesaConfig.paybillNumber !== paybillInput
+        (!paybillInput || matchedTenant.mpesaConfig.paybillNumber !== paybillInput)
       ) {
         throw new ConflictError(
-          `Paybill "${paybillInput}" does not match configured Paybill for ${matchedTenant.name}.`,
+          `Paybill "${paybillInput || '(missing)'}" does not match configured Paybill for ${matchedTenant.name}.`,
           403
         );
       }
@@ -10511,7 +11193,11 @@ export class TenantStore {
     const paybillNumber =
       matchedTenant.mpesaConfig?.paybillNumber || this.normalizePaybillNumber(paybillInput);
     const accountReference = (input.accountReference || '').trim();
-    const msisdn = (input.msisdn || '').trim() || '254700000000';
+    const rawMsisdn = (input.msisdn || '').trim() || '254700000000';
+    const msisdn =
+      rawMsisdn.length > 6
+        ? `${rawMsisdn.slice(0, 4)}****${rawMsisdn.slice(-2)}`
+        : '****';
     const requestedAmount = Number(input.amount);
     const channel = input.channel || 'Daraja C2B Webhook';
     const mpesaReceipt = (input.mpesaReceipt || '').trim().toUpperCase();
@@ -10680,7 +11366,43 @@ export class TenantStore {
   }
 
   // Finance & Accounting: Expensing Vouchers & Supporting Documents
+  private sanitizeExpenseForClient(expense: SchoolExpense): SchoolExpense {
+    const attachments: ExpenseAttachment[] = (expense.attachments || []).map((att) => {
+      const hasStorageKey = typeof att.storageKey === 'string' && att.storageKey.length > 0;
+      const mimeType: AllowedUploadMimeType =
+        att.mimeType === 'application/pdf' ||
+        att.mimeType === 'image/jpeg' ||
+        att.mimeType === 'image/png'
+          ? att.mimeType
+          : 'application/pdf';
+      const signedUrl = hasStorageKey
+        ? createSignedFileUrl({
+            storageKey: att.storageKey!,
+            tenantId: expense.tenantId,
+            fileName: att.fileName,
+            mimeType,
+          })
+        : att.signedUrl;
+      return {
+        id: att.id,
+        fileName: att.fileName,
+        mimeType: att.mimeType,
+        fileSize: att.fileSize,
+        docType: att.docType,
+        storageKey: att.storageKey,
+        signedUrl,
+        uploadedAt: att.uploadedAt,
+        uploadedBy: att.uploadedBy,
+      };
+    });
+    return {
+      ...expense,
+      attachments,
+    };
+  }
+
   private normalizeExpenseAttachments(
+    tenantId: string,
     raw:
       | Array<{
           fileName: string;
@@ -10698,7 +11420,6 @@ export class TenantStore {
       throw new ConflictError('Attach up to 6 supporting documents per expense voucher.', 400);
     }
     const validDocTypes = new Set<string>(EXPENSE_ATTACHMENT_TYPES);
-    const MAX_DATA_URL_LEN = 3_500_000; // ~2.5MB decoded binary per file
     const attachments: ExpenseAttachment[] = [];
 
     for (const item of raw) {
@@ -10707,26 +11428,27 @@ export class TenantStore {
       if (!fileName || !dataUrl.startsWith('data:')) {
         throw new ConflictError('Supporting document requires a valid file name and uploaded file data.', 400);
       }
-      if (dataUrl.length > MAX_DATA_URL_LEN) {
-        throw new ConflictError(`Attachment "${fileName}" exceeds the 2.5 MB file size limit.`, 400);
-      }
+
+      const saved = savePrivateUpload({
+        tenantId,
+        dataUrl,
+        fileName,
+        allowedMimeTypes: ALLOWED_ATTACHMENT_MIME_TYPES,
+        maxBytes: MAX_ATTACHMENT_BYTES,
+      });
+
       const docType: ExpenseAttachmentType =
         item.docType && validDocTypes.has(item.docType)
           ? item.docType
           : 'Other Supporting Document';
-      const mimeMatch = dataUrl.match(/^data:([^;]+);/);
-      const mimeType = (item.mimeType || mimeMatch?.[1] || 'application/octet-stream').trim();
-      const fileSize = Number.isFinite(Number(item.fileSize))
-        ? Math.max(0, Math.round(Number(item.fileSize)))
-        : Math.round((dataUrl.length * 3) / 4);
 
       attachments.push({
         id: `att-${randomUUID().slice(0, 8)}`,
-        fileName,
-        mimeType,
-        fileSize,
+        fileName: saved.fileName,
+        mimeType: saved.mimeType,
+        fileSize: saved.fileSize,
         docType,
-        dataUrl,
+        storageKey: saved.storageKey,
         uploadedAt: new Date().toISOString(),
         uploadedBy: (item.uploadedBy || '').trim() || defaultUploader,
       });
@@ -10789,7 +11511,7 @@ export class TenantStore {
         : new Date().toISOString().slice(0, 10);
 
     const recordedBy = (input.recordedBy || '').trim() || actor?.fullName || 'Bursar Office';
-    const attachments = this.normalizeExpenseAttachments(input.attachments, recordedBy);
+    const attachments = this.normalizeExpenseAttachments(tenantId, input.attachments, recordedBy);
 
     const expense: SchoolExpense = {
       id: `exp-${randomUUID().slice(0, 8)}`,
@@ -10830,7 +11552,7 @@ export class TenantStore {
       'fees'
     );
     this.syncTenant(tenantId, 'finance:expense-created');
-    return expense;
+    return this.sanitizeExpenseForClient(expense);
   }
 
   addExpenseAttachment(
@@ -10861,11 +11583,11 @@ export class TenantStore {
       throw new ConflictError('Maximum of 6 supporting documents reached for this voucher.', 400);
     }
 
-    const [createdAttachment] = this.normalizeExpenseAttachments([input], expense.recordedBy);
+    const [createdAttachment] = this.normalizeExpenseAttachments(tenantId, [input], expense.recordedBy);
     expense.attachments = [...existing, createdAttachment];
     this.persist();
     this.syncTenant(tenantId, 'finance:expense-attachment-added');
-    return expense;
+    return this.sanitizeExpenseForClient(expense);
   }
 
   deleteExpenseAttachment(
@@ -10884,14 +11606,18 @@ export class TenantStore {
       throw new ConflictError('Paid expense vouchers are posted and immutable.', 409);
     }
     const existing = expense.attachments || [];
+    const removed = existing.find((a) => a.id === attachmentId);
     const next = existing.filter((a) => a.id !== attachmentId);
     if (next.length === existing.length) {
       throw new ConflictError('Supporting document not found.', 404);
     }
+    if (removed?.storageKey) {
+      deletePrivateUpload(removed.storageKey);
+    }
     expense.attachments = next;
     this.persist();
     this.syncTenant(tenantId, 'finance:expense-attachment-deleted');
-    return expense;
+    return this.sanitizeExpenseForClient(expense);
   }
 
   updateExpenseStatus(
@@ -10970,7 +11696,7 @@ export class TenantStore {
     );
     this.persist();
     this.syncTenant(tenantId, 'finance:expense-updated');
-    return expense;
+    return this.sanitizeExpenseForClient(expense);
   }
 
   deleteExpense(
@@ -11057,7 +11783,7 @@ export class TenantStore {
     );
     this.persist();
     this.syncTenant(tenantId, 'finance:expense-reversed');
-    return expense;
+    return this.sanitizeExpenseForClient(expense);
   }
 
   // Finance Controls: eTIMS Receipt Verification
@@ -13712,7 +14438,7 @@ export class TenantStore {
     return null;
   }
 
-  importStudents(
+  async importStudents(
     tenantId: string,
     input: {
       dryRun?: boolean;
@@ -13723,7 +14449,7 @@ export class TenantStore {
       rows?: Array<Record<string, unknown>>;
     },
     actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>
-  ): StudentImportResult {
+  ): Promise<StudentImportResult> {
     const tenant = this.requireTenant(tenantId);
     const dryRun = input.dryRun !== false;
 
@@ -13731,24 +14457,14 @@ export class TenantStore {
     if (Array.isArray(input.rows)) {
       rawRecords = input.rows;
     } else if (typeof input.fileBase64 === 'string' && input.fileBase64.trim()) {
-      const cleanBase64 = input.fileBase64.replace(/^data:[^;]+;base64,/, '').trim();
-      const buf = Buffer.from(cleanBase64, 'base64');
-      const wb = XLSX.read(buf, { type: 'buffer', cellDates: false });
-      const firstSheet = wb.SheetNames[0];
-      if (!firstSheet) {
-        throw new ConflictError('Uploaded workbook contains no readable worksheet.', 400);
-      }
-      rawRecords = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheet], {
-        defval: '',
+      rawRecords = await parseBase64XlsxWithLimits(input.fileBase64, {
+        maxRows: 2000,
+        maxCols: 50,
       });
     } else if (typeof input.csvText === 'string' && input.csvText.trim()) {
-      const wb = XLSX.read(input.csvText, { type: 'string', raw: true });
-      const firstSheet = wb.SheetNames[0];
-      if (!firstSheet) {
-        throw new ConflictError('CSV input contains no readable rows.', 400);
-      }
-      rawRecords = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[firstSheet], {
-        defval: '',
+      rawRecords = parseCsvTextWithLimits(input.csvText, {
+        maxRows: 2000,
+        maxCols: 50,
       });
     } else {
       throw new ConflictError('Provide a CSV, Excel file, or parsed rows to import.', 400);
@@ -18093,6 +18809,19 @@ export class TenantStore {
     };
   }
 
+  canGroupDirectorReadTenant(userId: string, tenantId: string): boolean {
+    const directorStored = (this.state.users || []).find(
+      (u) => u.id === userId && u.role === 'Group Director' && u.status === 'Active'
+    );
+    if (!directorStored) return false;
+    return (this.state.schoolGroups || []).some(
+      (g) =>
+        g.status !== 'Suspended' &&
+        (g.directorUserIds || []).includes(directorStored.id) &&
+        (g.tenantIds || []).includes(tenantId)
+    );
+  }
+
   getGroupDirectorSchoolWorkspace(
     userId: string,
     tenantId: string,
@@ -18182,7 +18911,9 @@ export class TenantStore {
       (v) => v.tenantId === tenantId && !v.voided
     );
     const allMpesa = (this.state.mpesaTransactions || []).filter((m) => m.tenantId === tenantId);
-    const allExpenses = this.state.expenses.filter((e) => e.tenantId === tenantId && !e.voided);
+    const allExpenses = this.state.expenses
+      .filter((e) => e.tenantId === tenantId && !e.voided)
+      .map((e) => this.sanitizeExpenseForClient(e));
     const allEtims = (this.state.etimsChecks || []).filter(
       (e) => e.tenantId === tenantId && !e.voided
     );

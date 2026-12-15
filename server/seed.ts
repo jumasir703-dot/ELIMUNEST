@@ -54,6 +54,7 @@ import {
   type WhatsAppDispatchRecord,
 } from '../src/shared/types.ts';
 import {
+  assertNonProductionSeeding,
   generateOneTimePassword,
   hashPassword,
   resolveDeveloperBootstrapPassword,
@@ -225,27 +226,12 @@ export async function buildSeedUsers(): Promise<{
     },
   ];
 
-  const isProd = process.env.NODE_ENV === 'production';
-  const defaultDevPasswords: Record<string, string> = {
-    'super.admin@elimunest.platform': 'OakridgeSuper2026!',
-    'helena.vance@oakridge.ac.ke': 'OakridgeAdmin2026!',
-    'mary.wanjiru@oakridge.ac.ke': 'OakridgeBursar2026!',
-    'kamau.njoroge@oakridge.ac.ke': 'OakridgeTeach2026!',
-    'grace.admissions@oakridge.ac.ke': 'OakridgeReg2026!',
-    'david.chen@westfield.ac.ke': 'WestfieldAdmin2026!',
-    'elena.morales@westfield.ac.ke': 'WestfieldBursar2026!',
-    'arthur.pendelton@stjude.ac.ke': 'StJudeAdmin2026!',
-    'priya.nair@stjude.ac.ke': 'StJudeTeach2026!',
-  };
-
   const devCredentials: DevSeedCredential[] = [];
   const users: StoredTenantUser[] = [];
   for (const spec of specs) {
     const pw =
       spec.role === 'Developer'
-        ? resolveDeveloperBootstrapPassword().password
-        : !isProd && defaultDevPasswords[spec.email]
-        ? defaultDevPasswords[spec.email]
+        ? resolveDeveloperBootstrapPassword()?.password ?? generateOneTimePassword()
         : generateOneTimePassword();
     const passwordHash = await hashPassword(pw);
     devCredentials.push({ email: spec.email, role: spec.role, password: pw });
@@ -253,7 +239,7 @@ export async function buildSeedUsers(): Promise<{
       ...spec,
       passwordHash,
       status: 'Active',
-      mustChangePassword: isProd,
+      mustChangePassword: true,
       tokenVersion: 0,
       createdAt: now,
     });
@@ -261,9 +247,62 @@ export async function buildSeedUsers(): Promise<{
   return { users, devCredentials };
 }
 
+export interface PendingTenantVerification {
+  id: string;
+  tenantId: string;
+  adminUserId: string;
+  email: string;
+  tokenHash: string;
+  expiresAt: string;
+  createdAt: string;
+  verifiedAt?: string;
+}
+
+export interface DatabaseSecurityMigrations {
+  flaggedSeedAccountsV1?: boolean;
+  flaggedSeedAccountsV1At?: string;
+  flaggedSeedAccountsCount?: number;
+  adminSetupCompletedAt?: string;
+}
+
+export interface ActiveSessionRecord {
+  sid: string;
+  userId: string;
+  tenantId: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt?: string;
+  impersonatedBy?: {
+    id: string;
+    fullName: string;
+    email: string;
+    role: string;
+    readOnly: boolean;
+    startedAt: string;
+  };
+}
+
+export interface DeveloperApiTokenRecord {
+  id: string;
+  name: string;
+  prefix: string;
+  tokenHash: string;
+  scopes: Array<'dev:tenants' | 'dev:subscriptions' | 'dev:impersonate' | 'dev:telemetry'>;
+  createdByUserId: string;
+  createdByEmail: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt?: string;
+  lastUsedAt?: string;
+}
+
 export interface DatabaseState {
   tenants: Tenant[];
   users: StoredTenantUser[];
+  activeSessions?: ActiveSessionRecord[];
+  developerApiTokens?: DeveloperApiTokenRecord[];
+  pendingTenantVerifications?: PendingTenantVerification[];
+  securityMigrations?: DatabaseSecurityMigrations;
   academicYears?: AcademicYear[];
   academicTerms?: AcademicTerm[];
   mpesaWebhookHashes?: Record<string, string>;
@@ -839,6 +878,12 @@ export function createEmptyDatabase(): DatabaseState {
   return {
     tenants: [],
     users: [],
+    activeSessions: [],
+    developerApiTokens: [],
+    pendingTenantVerifications: [],
+    securityMigrations: {
+      flaggedSeedAccountsV1: true,
+    },
     academicYears: [],
     academicTerms: [],
     mpesaWebhookHashes: {},
@@ -898,6 +943,7 @@ export async function createSeedDatabase(options?: {
   if (options?.empty) {
     return { state: createEmptyDatabase(), devCredentials: [] };
   }
+  assertNonProductionSeeding('createSeedDatabase');
 
   const oakWebhookSecret = randomBytes(24).toString('hex');
   const westWebhookSecret = randomBytes(24).toString('hex');
@@ -2726,7 +2772,7 @@ export async function createSeedDatabase(options?: {
         hashWebhook,
         webhookSecret: straphSecret,
       },
-      { mustChangePassword: process.env.NODE_ENV === 'production' }
+      { mustChangePassword: true }
     );
     tenants.push(stRaphael.tenant);
     users.push(...stRaphael.users);
@@ -2771,6 +2817,12 @@ export async function createSeedDatabase(options?: {
   const state: DatabaseState = {
     tenants,
     users,
+    activeSessions: [],
+    developerApiTokens: [],
+    pendingTenantVerifications: [],
+    securityMigrations: {
+      flaggedSeedAccountsV1: true,
+    },
     academicYears,
     academicTerms,
     mpesaWebhookHashes,
@@ -2828,7 +2880,7 @@ export async function createSeedDatabase(options?: {
       statutorySchedules: DEFAULT_STATUTORY_RATE_SCHEDULES,
       computeStatutoryDeductions,
       hashWebhook,
-      mustChangePassword: process.env.NODE_ENV === 'production',
+      mustChangePassword: true,
     });
     if (distributed.credentials.length > 0) {
       devCredentials.push(...distributed.credentials);
@@ -2838,7 +2890,7 @@ export async function createSeedDatabase(options?: {
       statutorySchedules: DEFAULT_STATUTORY_RATE_SCHEDULES,
       computeStatutoryDeductions,
       hashWebhook,
-      mustChangePassword: process.env.NODE_ENV === 'production',
+      mustChangePassword: true,
     });
     if (twelveSchools.credentials.length > 0) {
       const existingCredEmails = new Set(devCredentials.map((c) => c.email.toLowerCase()));

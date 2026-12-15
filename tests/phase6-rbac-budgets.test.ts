@@ -1,25 +1,17 @@
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import request from 'supertest';
 import { app, store } from '../server';
+import { loginAs, type TestSessionClient } from './helpers/authTestHelper';
 
 describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget Approver & Custom Budgets', () => {
   let tenantId = '';
   let domain = '';
-  let adminToken = '';
-  let bursarToken = '';
+  let adminClient: TestSessionClient;
+  let bursarClient: TestSessionClient;
 
   const activate = async (email: string, tempPass: string, permPass: string) => {
-    const login = await request(app)
-      .post('/api/auth/login')
-      .send({ email, password: tempPass });
-    expect(login.status).toBe(200);
-    if (!login.body.user.mustChangePassword) return login.body.token as string;
-    const chg = await request(app)
-      .post('/api/auth/change-password')
-      .set('Authorization', `Bearer ${login.body.token}`)
-      .send({ currentPassword: tempPass, newPassword: permPass });
-    expect(chg.status).toBe(200);
-    return chg.body.token as string;
+    const { client, res } = await loginAs(app, email, tempPass, permPass);
+    expect(res.status).toBe(200);
+    return client;
   };
 
   beforeAll(async () => {
@@ -33,19 +25,16 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
     domain = tenant.emailDomain || 'oakridge.ac.ke';
 
     const adminCred = devCredentials.find((c) => c.role === 'Admin')!;
-    adminToken = await activate(adminCred.email, adminCred.password, 'AdminPhase6!');
+    adminClient = await activate(adminCred.email, adminCred.password, 'AdminPhase6!');
 
-    const bursarRes = await request(app)
-      .post('/api/auth/users')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({
-        fullName: 'Bursar Maker',
-        email: `bursar.p6@${domain}`,
-        role: 'Bursar',
-        phone: '+254712000601',
-      });
+    const bursarRes = await adminClient.post('/api/auth/users').send({
+      fullName: 'Bursar Maker',
+      email: `bursar.p6@${domain}`,
+      role: 'Bursar',
+      phone: '+254712000601',
+    });
     expect(bursarRes.status).toBe(201);
-    bursarToken = await activate(
+    bursarClient = await activate(
       bursarRes.body.user.email,
       bursarRes.body.oneTimePassword,
       'BursarPhase6!'
@@ -53,20 +42,16 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
   });
 
   it('enforces Read Only vs Read & Edit per module on staff accounts and custom roles', async () => {
-    // Provision a Registrar with Admissions = Read Only, Communications = Read & Edit
-    const regCreate = await request(app)
-      .post('/api/auth/users')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({
-        fullName: 'ReadOnly Registrar',
-        email: `ro.reg@${domain}`,
-        role: 'Registrar',
-        moduleAccess: {
-          analytics: 'read',
-          admissions: 'read',
-          communications: 'edit',
-        },
-      });
+    const regCreate = await adminClient.post('/api/auth/users').send({
+      fullName: 'ReadOnly Registrar',
+      email: `ro.reg@${domain}`,
+      role: 'Registrar',
+      moduleAccess: {
+        analytics: 'read',
+        admissions: 'read',
+        communications: 'edit',
+      },
+    });
     expect(regCreate.status).toBe(201);
     expect(regCreate.body.user.moduleAccess).toEqual({
       analytics: 'read',
@@ -74,24 +59,18 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
       communications: 'edit',
     });
 
-    const regToken = await activate(
+    const regClient = await activate(
       regCreate.body.user.email,
       regCreate.body.oneTimePassword,
       'RegReadOnly2026!'
     );
 
-    // Can read workspace (includes students because admissions is read)
-    const wsRes = await request(app)
-      .get('/api/workspace')
-      .set('Authorization', `Bearer ${regToken}`)
-      .set('x-tenant-id', tenantId);
+    const wsRes = await regClient.get('/api/workspace').set('x-tenant-id', tenantId);
     expect(wsRes.status).toBe(200);
     expect(wsRes.body.students.length).toBeGreaterThan(0);
 
-    // Blocked from mutating Admissions (Read Only -> 403)
-    const enrolBlocked = await request(app)
+    const enrolBlocked = await regClient
       .post('/api/students/enroll')
-      .set('Authorization', `Bearer ${regToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         fullName: 'Blocked Learner',
@@ -108,10 +87,8 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
     expect(enrolBlocked.status).toBe(403);
     expect(String(enrolBlocked.body.error || '')).toMatch(/read-only/i);
 
-    // Allowed to mutate Communications (Read & Edit -> 201)
-    const annAllowed = await request(app)
+    const annAllowed = await regClient
       .post('/api/communications/announcements')
-      .set('Authorization', `Bearer ${regToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         title: 'Admissions Open Day',
@@ -121,27 +98,22 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
       });
     expect(annAllowed.status).toBe(201);
 
-    // Upgrade Admissions to Read & Edit via custom role & sync existing user
-    const customRoleRes = await request(app)
-      .post('/api/auth/roles/custom')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({
-        name: 'Admissions Editor',
-        baseRole: 'Registrar',
-        defaultModules: ['analytics', 'admissions', 'communications'],
-        defaultModuleAccess: {
-          analytics: 'read',
-          admissions: 'edit',
-          communications: 'read',
-        },
-        syncExistingUsers: false,
-      });
+    const customRoleRes = await adminClient.post('/api/auth/roles/custom').send({
+      name: 'Admissions Editor',
+      baseRole: 'Registrar',
+      defaultModules: ['analytics', 'admissions', 'communications'],
+      defaultModuleAccess: {
+        analytics: 'read',
+        admissions: 'edit',
+        communications: 'read',
+      },
+      syncExistingUsers: false,
+    });
     expect(customRoleRes.status).toBe(201);
     const customRoleId = customRoleRes.body.customRole.id;
 
-    const patchRes = await request(app)
+    const patchRes = await adminClient
       .patch(`/api/auth/users/${regCreate.body.user.id}/access`)
-      .set('Authorization', `Bearer ${adminToken}`)
       .send({
         role: 'Registrar',
         customRoleId,
@@ -153,10 +125,8 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
       });
     expect(patchRes.status).toBe(200);
 
-    // Now Admissions write succeeds (201) and Communications write is blocked (403)
-    const enrolAllowed = await request(app)
+    const enrolAllowed = await regClient
       .post('/api/students/enroll')
-      .set('Authorization', `Bearer ${regToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         fullName: 'Permitted Learner',
@@ -172,9 +142,8 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
       });
     expect(enrolAllowed.status).toBe(201);
 
-    const annBlocked = await request(app)
+    const annBlocked = await regClient
       .post('/api/communications/announcements')
-      .set('Authorization', `Bearer ${regToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         title: 'Blocked Notice',
@@ -186,30 +155,24 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
   });
 
   it('supports creating custom departmental budgets and signing them off via Budget Approver role', async () => {
-    // 1. Provision a dedicated Budget Approver user
-    const approverCreate = await request(app)
-      .post('/api/auth/users')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .send({
-        fullName: 'BOM Finance Chair',
-        email: `approver.p6@${domain}`,
-        role: 'Budget Approver',
-        phone: '+254712000602',
-      });
+    const approverCreate = await adminClient.post('/api/auth/users').send({
+      fullName: 'BOM Finance Chair',
+      email: `approver.p6@${domain}`,
+      role: 'Budget Approver',
+      phone: '+254712000602',
+    });
     expect(approverCreate.status).toBe(201);
     expect(approverCreate.body.user.role).toBe('Budget Approver');
     expect(approverCreate.body.user.moduleAccess?.fees).toBe('read');
 
-    const approverToken = await activate(
+    const approverClient = await activate(
       approverCreate.body.user.email,
       approverCreate.body.oneTimePassword,
       'ApproverPhase6!'
     );
 
-    // 2. Bursar creates a brand-new custom departmental budget for Term 3
-    const createBudget = await request(app)
+    const createBudget = await bursarClient
       .post('/api/finance/budgets')
-      .set('Authorization', `Bearer ${bursarToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         category: 'Robotics & STEM Club',
@@ -223,20 +186,12 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
     expect(createBudget.body.budget.status).toBe('Pending Approval');
     const budgetId = createBudget.body.budget.id;
 
-    // 3. Budget Approver can read Finance workspace
-    const approverWs = await request(app)
-      .get('/api/workspace')
-      .set('Authorization', `Bearer ${approverToken}`)
-      .set('x-tenant-id', tenantId);
+    const approverWs = await approverClient.get('/api/workspace').set('x-tenant-id', tenantId);
     expect(approverWs.status).toBe(200);
-    expect(
-      approverWs.body.budgets.some((b: { id: string }) => b.id === budgetId)
-    ).toBe(true);
+    expect(approverWs.body.budgets.some((b: { id: string }) => b.id === budgetId)).toBe(true);
 
-    // 4. Budget Approver CANNOT create budgets, create expenses, or create invoices
-    const blockedBudgetCreate = await request(app)
+    const blockedBudgetCreate = await approverClient
       .post('/api/finance/budgets')
-      .set('Authorization', `Bearer ${approverToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         category: 'Unauthorized Line',
@@ -244,9 +199,8 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
       });
     expect(blockedBudgetCreate.status).toBe(403);
 
-    const blockedExpense = await request(app)
+    const blockedExpense = await approverClient
       .post('/api/finance/expenses')
-      .set('Authorization', `Bearer ${approverToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         title: 'Blocked Voucher',
@@ -259,10 +213,8 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
       });
     expect(blockedExpense.status).toBe(403);
 
-    // 5. Maker-Checker: Bursar who created the budget CANNOT approve their own budget
-    const selfApprove = await request(app)
+    const selfApprove = await bursarClient
       .patch('/api/finance/budgets/approval')
-      .set('Authorization', `Bearer ${bursarToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         budgetId,
@@ -270,10 +222,8 @@ describe('Phase 6: Granular Module Access (Read Only vs Read & Edit), Budget App
       });
     expect(selfApprove.status).toBe(403);
 
-    // 6. Budget Approver CAN approve the budget line
-    const approved = await request(app)
+    const approved = await approverClient
       .patch('/api/finance/budgets/approval')
-      .set('Authorization', `Bearer ${approverToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         budgetId,

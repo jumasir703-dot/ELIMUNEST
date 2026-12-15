@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import request from 'supertest';
 import { app, store } from '../server';
+import { loginAs } from './helpers/authTestHelper';
 import {
   computeStatutoryDeductions,
   createSeedDatabase,
@@ -13,19 +13,16 @@ import {
 } from '../server/seedStRaphael.ts';
 import {
   distributeStRaphaelIntoThreeTenantsIfNeeded,
-  THREE_TENANT_DEFAULT_PASSWORDS,
 } from '../server/seedThreeTenants.ts';
 import {
   distributeIntoTwelveSchoolsIfNeeded,
   NEW_FIVE_SCHOOL_IDS,
   PLAYGROUP_TO_GRADE9_GRADES,
   SENIOR_SCHOOL_GRADES,
-  TWELVE_SCHOOL_DEFAULT_PASSWORDS,
   TWELVE_SCHOOL_IDS,
   TWELVE_SCHOOL_SPECS,
 } from '../server/seedTwelveTenants.ts';
 import {
-  DEFAULT_DEV_BOOTSTRAP_PASSWORD,
   DEVELOPER_EMAIL,
   verifyPassword,
 } from '../server/middleware/adminAuth.ts';
@@ -50,14 +47,16 @@ describe('12-School Random Distribution, Subscription Tiers, Grade Scopes & Tena
 
     const devUser = state.users.find((u) => u.email === DEVELOPER_EMAIL);
     expect(devUser).toBeDefined();
-    expect(await verifyPassword(DEFAULT_DEV_BOOTSTRAP_PASSWORD, devUser!.passwordHash)).toBe(true);
+    expect(devUser!.mustChangePassword).toBe(true);
+    const devCred = devCredentials.find((c) => c.email === DEVELOPER_EMAIL)!;
+    expect(devCred).toBeDefined();
+    expect(await verifyPassword(devCred.password, devUser!.passwordHash)).toBe(true);
 
-    for (const [email, expectedPw] of Object.entries({
-      ...TWELVE_SCHOOL_DEFAULT_PASSWORDS,
-    })) {
-      const user = state.users.find((u) => u.email === email);
-      expect(user, `Missing portal user ${email}`).toBeDefined();
-      expect(await verifyPassword(expectedPw, user!.passwordHash)).toBe(true);
+    for (const cred of devCredentials) {
+      const user = state.users.find((u) => u.email === cred.email);
+      expect(user, `Missing portal user ${cred.email}`).toBeDefined();
+      expect(user!.mustChangePassword).toBe(true);
+      expect(await verifyPassword(cred.password, user!.passwordHash)).toBe(true);
     }
     expect(devCredentials.some((c) => c.email === 'francis.gachagua@nyerisenior.ac.ke')).toBe(true);
 
@@ -238,39 +237,35 @@ describe('12-School Random Distribution, Subscription Tiers, Grade Scopes & Tena
 
   it('allows Developer Admin to edit school/tenant names via PATCH /api/dev/tenants/:id with RBAC and duplicate protection', async () => {
     await store.ensureInitialized();
-    await store.resetForTests({ empty: false, includeLargeTenants: true });
+    const { devCredentials } = await store.resetForTests({ empty: false, includeLargeTenants: true });
+    const devCred = devCredentials.find((c) => c.email === DEVELOPER_EMAIL)!;
 
-    const devLogin = await request(app).post('/api/auth/login').send({
-      email: DEVELOPER_EMAIL,
-      password: DEFAULT_DEV_BOOTSTRAP_PASSWORD,
-    });
-    expect(devLogin.status).toBe(200);
-    const devToken = devLogin.body.token as string;
+    const devLogin = await loginAs(app, DEVELOPER_EMAIL, devCred.password, 'DevMasterStrong2026!');
+    expect(devLogin.res.status).toBe(200);
+    const devClient = devLogin.client;
 
-    // Non-developer user must receive 403
     const schoolAdminEmail = 'amina.hassan@mombasahorizon.ac.ke';
-    const schoolAdminLogin = await request(app).post('/api/auth/login').send({
-      email: schoolAdminEmail,
-      password: THREE_TENANT_DEFAULT_PASSWORDS[schoolAdminEmail],
-    });
-    expect(schoolAdminLogin.status).toBe(200);
-    const forbiddenRes = await request(app)
+    const schoolAdminCred = devCredentials.find((c) => c.email === schoolAdminEmail)!;
+    const schoolAdminLogin = await loginAs(
+      app,
+      schoolAdminEmail,
+      schoolAdminCred.password,
+      'HorizonAdminStrong2026!'
+    );
+    expect(schoolAdminLogin.res.status).toBe(200);
+
+    const forbiddenRes = await schoolAdminLogin.client
       .patch('/api/dev/tenants/tenant-nyeri-senior')
-      .set('Authorization', `Bearer ${schoolAdminLogin.body.token}`)
       .send({ name: 'Unauthorized Rename' });
     expect(forbiddenRes.status).toBe(403);
 
-    // Duplicate name against another tenant returns 409
-    const dupRes = await request(app)
+    const dupRes = await devClient
       .patch('/api/dev/tenants/tenant-nyeri-senior')
-      .set('Authorization', `Bearer ${devToken}`)
       .send({ name: 'Oakridge Preparatory Academy' });
     expect(dupRes.status).toBe(409);
 
-    // Valid rename updates name, mpesa accountName, and records UPDATE_TENANT_DETAILS audit log
-    const renameRes = await request(app)
+    const renameRes = await devClient
       .patch('/api/dev/tenants/tenant-nyeri-senior')
-      .set('Authorization', `Bearer ${devToken}`)
       .send({
         name: 'Mt. Kenya Highland Senior Academy',
         location: 'Nyeri Town, Central KE',

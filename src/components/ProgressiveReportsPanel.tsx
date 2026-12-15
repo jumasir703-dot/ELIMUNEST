@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
-import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,7 +17,8 @@ import { saasApi } from '../lib/api';
 import type { SystemNavigationTarget } from '../lib/globalSearch';
 import {
   createBrandedWorksheetFromObjects,
-  parseExcelSheetRowsSmart,
+  downloadExcelWorkbook,
+  readSpreadsheetFileSmart,
 } from '../lib/documentBranding';
 import { downloadProgressiveReportPdf } from '../lib/pdfDocuments';
 import { isNonSatExamResult, shortenCycleTitle, sortExamCyclesChronologically } from '../lib/examAnalytics';
@@ -549,7 +549,7 @@ export function ProgressiveReportsPanel({
     }
   }
 
-  function handleDownloadImportTemplate() {
+  async function handleDownloadImportTemplate() {
     if (cohortStudents.length === 0) {
       onNotify('No active learners in the selected cohort to export a template.', 'error');
       return;
@@ -599,12 +599,13 @@ export function ProgressiveReportsPanel({
       `${importLabel || 'Progressive Report'} Template (${selectedGrade}${effectiveStream !== 'All' ? ` Stream ${effectiveStream}` : ''})`,
       rows
     );
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, worksheet, `${selectedGrade} ${effectiveStream}`.slice(0, 31));
     const safeName = `${importLabel || 'progressive'}-${selectedGrade}-${effectiveStream}`
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
       .toLowerCase();
-    XLSX.writeFile(wb, `${tenant.slug}-${safeName}-template.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...worksheet, name: `${selectedGrade} ${effectiveStream}`.slice(0, 31) }],
+      `${tenant.slug}-${safeName}-template.xlsx`
+    );
     onNotify(
       `Downloaded progressive report template for ${cohortStudents.length} learner(s) across ${templateSubjects.length} subject(s).`
     );
@@ -619,14 +620,7 @@ export function ProgressiveReportsPanel({
     setBlockedImportColumns([]);
 
     try {
-      const buffer = await file.arrayBuffer();
-      const wb = XLSX.read(buffer, { type: 'array' });
-      const firstSheet = wb.SheetNames[0];
-      if (!firstSheet) {
-        onNotify('The uploaded workbook has no sheets.', 'error');
-        return;
-      }
-      const rows = parseExcelSheetRowsSmart(wb.Sheets[firstSheet], [
+      const rows = await readSpreadsheetFileSmart(file, [
         'adm',
         'student',
         'name',

@@ -1,7 +1,9 @@
-import * as XLSX from 'xlsx';
 import {
   createBrandedAoaWorksheet,
   createBrandedWorksheetFromObjects,
+  downloadExcelWorkbook,
+  type BrandedWorkbookSheet,
+  type BrandedWorksheetData,
 } from './documentBranding';
 import {
   EXPENSE_CATEGORIES,
@@ -580,7 +582,7 @@ function resolveReportTenant(report: FinancialBooksReport): Tenant | { name: str
   );
 }
 
-function buildProfitAndLossSheet(report: FinancialBooksReport): XLSX.WorkSheet {
+function buildProfitAndLossSheet(report: FinancialBooksReport): BrandedWorksheetData {
   const rows: Array<Array<string | number>> = [
     ['Section', 'Account / Votehead', 'Billed / Incurred', 'Cash Settled', 'Uncollected / Accrued', 'Share (%)'],
     ...report.revenueLines.map((r) => [
@@ -637,7 +639,7 @@ function buildProfitAndLossSheet(report: FinancialBooksReport): XLSX.WorkSheet {
   );
 }
 
-function buildBalanceSheetWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
+function buildBalanceSheetWorksheet(report: FinancialBooksReport): BrandedWorksheetData {
   const rows: Array<Array<string | number>> = [
     ['Classification', 'Account Line Item', `Amount (${report.currency})`],
     ['CURRENT ASSETS', 'Cash & Bank Equivalents (Positive Treasury)', report.cashAssetBalance],
@@ -664,7 +666,7 @@ function buildBalanceSheetWorksheet(report: FinancialBooksReport): XLSX.WorkShee
   );
 }
 
-function buildTrialBalanceWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
+function buildTrialBalanceWorksheet(report: FinancialBooksReport): BrandedWorksheetData {
   const rows: Array<Array<string | number>> = [
     ['Account Code', 'Account Name', 'Account Class', `Debit (${report.currency})`, `Credit (${report.currency})`],
     ...report.trialBalanceRows.map((r) => [
@@ -694,7 +696,7 @@ function buildTrialBalanceWorksheet(report: FinancialBooksReport): XLSX.WorkShee
   );
 }
 
-function buildCashFlowWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
+function buildCashFlowWorksheet(report: FinancialBooksReport): BrandedWorksheetData {
   const rows: Array<Array<string | number>> = [
     ['Payment Channel', `Cash Inflows (${report.currency})`, `Cash Outflows (${report.currency})`, `Net Cash Balance (${report.currency})`],
     ...report.cashChannelLines.map((c) => [c.method, c.inflows, c.outflows, c.netBalance]),
@@ -719,7 +721,7 @@ function buildCashFlowWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
   );
 }
 
-function buildCashbookWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
+function buildCashbookWorksheet(report: FinancialBooksReport): BrandedWorksheetData {
   const rows = report.cashbookEntries.map((c) => ({
     Date: c.entryDate,
     Voucher_or_Receipt: c.voucherOrReceipt,
@@ -745,7 +747,7 @@ function buildCashbookWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
   );
 }
 
-function buildDebtorsWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
+function buildDebtorsWorksheet(report: FinancialBooksReport): BrandedWorksheetData {
   const rows = report.debtorsSchedule.map((d) => ({
     Invoice_No: d.invoiceNumber,
     Student_Code: d.studentCode,
@@ -770,7 +772,7 @@ function buildDebtorsWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
   );
 }
 
-function buildPayablesAndAuditWorksheet(report: FinancialBooksReport): XLSX.WorkSheet {
+function buildPayablesAndAuditWorksheet(report: FinancialBooksReport): BrandedWorksheetData {
   const rows = report.payablesAndAuditSchedule.map((p) => ({
     Voucher_No: p.voucherNumber,
     Expense_Date: p.expenseDate,
@@ -795,11 +797,11 @@ function buildPayablesAndAuditWorksheet(report: FinancialBooksReport): XLSX.Work
   );
 }
 
-export function downloadFinancialBooksExcel(
+export async function downloadFinancialBooksExcel(
   report: FinancialBooksReport,
   book: AccountingExportBook
-): string {
-  const wb = XLSX.utils.book_new();
+): Promise<string> {
+  const sheets: BrandedWorkbookSheet[] = [];
   const safeSlug = report.tenantName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
   const dateTag = report.asOfDate;
 
@@ -826,42 +828,46 @@ export function downloadFinancialBooksExcel(
         colWidths: [44, 24],
       }
     );
-    XLSX.utils.book_append_sheet(wb, execWs, 'Executive Summary');
-    XLSX.utils.book_append_sheet(wb, buildProfitAndLossSheet(report), 'Profit & Loss');
-    XLSX.utils.book_append_sheet(wb, buildBalanceSheetWorksheet(report), 'Balance Sheet');
-    XLSX.utils.book_append_sheet(wb, buildTrialBalanceWorksheet(report), 'Trial Balance');
-    XLSX.utils.book_append_sheet(wb, buildCashFlowWorksheet(report), 'Cash Flow');
-    XLSX.utils.book_append_sheet(wb, buildCashbookWorksheet(report), 'General Cashbook');
-    XLSX.utils.book_append_sheet(wb, buildDebtorsWorksheet(report), 'Fee Debtors');
-    XLSX.utils.book_append_sheet(wb, buildPayablesAndAuditWorksheet(report), 'Expense & Audit');
+    sheets.push(
+      { ...execWs, name: 'Executive Summary' },
+      { ...buildProfitAndLossSheet(report), name: 'Profit & Loss' },
+      { ...buildBalanceSheetWorksheet(report), name: 'Balance Sheet' },
+      { ...buildTrialBalanceWorksheet(report), name: 'Trial Balance' },
+      { ...buildCashFlowWorksheet(report), name: 'Cash Flow' },
+      { ...buildCashbookWorksheet(report), name: 'General Cashbook' },
+      { ...buildDebtorsWorksheet(report), name: 'Fee Debtors' },
+      { ...buildPayablesAndAuditWorksheet(report), name: 'Expense & Audit' }
+    );
 
     const fileName = `${safeSlug}-financial-books-${dateTag}.xlsx`;
-    XLSX.writeFile(wb, fileName);
+    await downloadExcelWorkbook(sheets, fileName);
     return fileName;
   }
 
   let fileName = `${safeSlug}-accounting-${dateTag}.xlsx`;
   if (book === 'PL_STATEMENT') {
-    XLSX.utils.book_append_sheet(wb, buildProfitAndLossSheet(report), 'Profit & Loss');
+    sheets.push({ ...buildProfitAndLossSheet(report), name: 'Profit & Loss' });
     fileName = `${safeSlug}-profit-and-loss-${dateTag}.xlsx`;
   } else if (book === 'BALANCE_SHEET') {
-    XLSX.utils.book_append_sheet(wb, buildBalanceSheetWorksheet(report), 'Balance Sheet');
+    sheets.push({ ...buildBalanceSheetWorksheet(report), name: 'Balance Sheet' });
     fileName = `${safeSlug}-balance-sheet-${dateTag}.xlsx`;
   } else if (book === 'TRIAL_BALANCE') {
-    XLSX.utils.book_append_sheet(wb, buildTrialBalanceWorksheet(report), 'Trial Balance');
+    sheets.push({ ...buildTrialBalanceWorksheet(report), name: 'Trial Balance' });
     fileName = `${safeSlug}-trial-balance-${dateTag}.xlsx`;
   } else if (book === 'CASH_FLOW') {
-    XLSX.utils.book_append_sheet(wb, buildCashFlowWorksheet(report), 'Cash Flow');
+    sheets.push({ ...buildCashFlowWorksheet(report), name: 'Cash Flow' });
     fileName = `${safeSlug}-cash-flow-${dateTag}.xlsx`;
   } else if (book === 'CASHBOOK') {
-    XLSX.utils.book_append_sheet(wb, buildCashbookWorksheet(report), 'General Cashbook');
+    sheets.push({ ...buildCashbookWorksheet(report), name: 'General Cashbook' });
     fileName = `${safeSlug}-general-cashbook-${dateTag}.xlsx`;
   } else if (book === 'DEBTORS_PAYABLES') {
-    XLSX.utils.book_append_sheet(wb, buildDebtorsWorksheet(report), 'Fee Debtors');
-    XLSX.utils.book_append_sheet(wb, buildPayablesAndAuditWorksheet(report), 'Payables & Audit');
+    sheets.push(
+      { ...buildDebtorsWorksheet(report), name: 'Fee Debtors' },
+      { ...buildPayablesAndAuditWorksheet(report), name: 'Payables & Audit' }
+    );
     fileName = `${safeSlug}-debtors-payables-${dateTag}.xlsx`;
   }
 
-  XLSX.writeFile(wb, fileName);
+  await downloadExcelWorkbook(sheets, fileName);
   return fileName;
 }

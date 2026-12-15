@@ -595,6 +595,11 @@ export function writeSnapshotsToDirectory(state: DatabaseState, targetDir: strin
 export function readSnapshotsFromDirectory(
   snapshotDir: string
 ): { state: DatabaseState; manifest: SnapshotManifest } | null {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'Refusing to load seed snapshots when NODE_ENV=production. Production must use persisted KV/database storage.'
+    );
+  }
   const manifestPath = path.join(snapshotDir, 'manifest.json');
   if (!fs.existsSync(manifestPath)) return null;
 

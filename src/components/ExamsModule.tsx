@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   Award,
@@ -22,7 +21,10 @@ import {
 } from 'lucide-react';
 import { saasApi } from '../lib/api';
 import type { SystemNavigationTarget } from '../lib/globalSearch';
-import { createBrandedWorksheetFromObjects } from '../lib/documentBranding';
+import {
+  createBrandedWorksheetFromObjects,
+  downloadExcelWorkbook,
+} from '../lib/documentBranding';
 import {
   downloadAcademicReportCardPdf,
   downloadExamBroadsheetPdf,
@@ -448,7 +450,7 @@ export function ExamsModule({
     };
   }, [isAllSubjectsMode, allSubjectsRankedRows, singleSubjectRows, is844, kcseBest7Mode]);
 
-  function handleExportMeritListExcel() {
+  async function handleExportMeritListExcel() {
     if (!activeCycle) return;
     const scopeLabel =
       effectiveStreamFilter === 'All' ? 'All Streams' : `Stream ${effectiveStreamFilter}`;
@@ -478,20 +480,15 @@ export function ExamsModule({
       return rec;
     });
 
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(
-      wb,
-      createBrandedWorksheetFromObjects(
-        tenant,
-        `${activeCycle.title} — Merit List (${selectedGrade} · ${scopeLabel})`,
-        rows
-      ),
-      'Merit List'
+    const meritSheet = createBrandedWorksheetFromObjects(
+      tenant,
+      `${activeCycle.title} — Merit List (${selectedGrade} · ${scopeLabel})`,
+      rows
     );
     const safeName = `${tenant.slug}-${activeCycle.title}-${selectedGrade}-${scopeLabel}-merit`
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
       .toLowerCase();
-    XLSX.writeFile(wb, `${safeName}.xlsx`);
+    await downloadExcelWorkbook([{ ...meritSheet, name: 'Merit List' }], `${safeName}.xlsx`);
     onNotify(`Downloaded branded Merit List for ${selectedGrade} (${scopeLabel}).`);
   }
 
@@ -2349,7 +2346,8 @@ export function ExamsModule({
                 <button
                   type="button"
                   disabled={classWhatsAppQueue.length === 0}
-                  onClick={() => {
+                  onClick={async () => {
+                    if (!activeCycle) return;
                     const rows = classWhatsAppQueue.map((item) => ({
                       'Adm No': item.row.student.studentCode,
                       'Student Name': item.row.student.fullName,
@@ -2361,18 +2359,13 @@ export function ExamsModule({
                       Rank: item.row.displayRank ? `#${item.row.displayRank}` : '—',
                       'SMS Digest': item.smsDigest,
                     }));
-                    const wb = XLSX.utils.book_new();
-                    XLSX.utils.book_append_sheet(
-                      wb,
-                      createBrandedWorksheetFromObjects(
-                        tenant,
-                        `${activeCycle.title} — Guardian SMS/WhatsApp Dispatch (${selectedGrade})`,
-                        rows
-                      ),
-                      'Dispatch List'
+                    const dispatchSheet = createBrandedWorksheetFromObjects(
+                      tenant,
+                      `${activeCycle.title} — Guardian SMS/WhatsApp Dispatch (${selectedGrade})`,
+                      rows
                     );
-                    XLSX.writeFile(
-                      wb,
+                    await downloadExcelWorkbook(
+                      [{ ...dispatchSheet, name: 'Dispatch List' }],
                       `${tenant.slug}-${selectedGrade.replace(/\s+/g, '_').toLowerCase()}-sms-dispatch.xlsx`
                     );
                     onNotify(`Downloaded SMS/WhatsApp dispatch sheet for ${selectedGrade}.`);

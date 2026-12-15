@@ -106,9 +106,19 @@ const AUDIT_ACTION_BADGES: Record<AdminAuditAction, string> = {
     'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300',
   UPDATE_GROUP_BILLING:
     'border-indigo-200 bg-indigo-50 text-indigo-800 dark:border-indigo-900/60 dark:bg-indigo-950/40 dark:text-indigo-300',
+  APPROVE_TENANT:
+    'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300',
+  ADMIN_SETUP:
+    'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300',
+  CREATE_DEV_API_TOKEN:
+    'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300',
+  REVOKE_DEV_API_TOKEN:
+    'border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300',
 };
 
 const STATUS_BADGE_STYLES: Record<TenantStatus, string> = {
+  Pending:
+    'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300',
   Active:
     'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300',
   Trial:
@@ -1109,7 +1119,7 @@ export function SuperAdminModule({
                   <input
                     ref={editLogoInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    accept="image/png,image/jpeg,.png,.jpg,.jpeg"
                     onChange={(e) => {
                       handleLogoFileChange(e.target.files?.[0], 'edit');
                       e.target.value = '';
@@ -2205,7 +2215,7 @@ export function SuperAdminModule({
                 <input
                   ref={provisionLogoInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                  accept="image/png,image/jpeg,.png,.jpg,.jpeg"
                   onChange={(e) => {
                     handleLogoFileChange(e.target.files?.[0], 'provision');
                     e.target.value = '';

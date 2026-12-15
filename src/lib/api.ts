@@ -108,8 +108,58 @@ import type {
   WsServerEvent,
 } from '../shared/types';
 
-const AUTH_SESSION_STORAGE_KEY = 'elimunest_auth_session_v1';
-const DEV_RESTORE_SESSION_STORAGE_KEY = 'elimunest_dev_restore_session_v1';
+const API_BASE_URL = (
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL ||
+  ''
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+// Purge any legacy token keys from pre-cookie builds so stale secrets do not linger in localStorage.
+if (typeof window !== 'undefined') {
+  try {
+    window.localStorage.removeItem('elimunest_auth_session_v1');
+    window.localStorage.removeItem('elimunest_dev_restore_session_v1');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readCsrfCookieValue(): string | null {
+  if (typeof document === 'undefined' || !document.cookie) return null;
+  const parts = document.cookie.split(';');
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === 'elimunest_csrf') {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function resolveApiUrl(url: string): string {
+  if (!API_BASE_URL || /^https?:\/\//i.test(url)) return url;
+  return `${API_BASE_URL}${url.startsWith('/') ? url : `/${url}`}`;
+}
+
+function resolveWsUrl(): string {
+  if (API_BASE_URL) {
+    try {
+      const parsed = new URL(API_BASE_URL);
+      const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${parsed.host}/ws`;
+    } catch {
+      // fall back to window.location
+    }
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws`;
+}
 
 export interface TenantSuspensionNotice {
   message: string;
@@ -130,45 +180,18 @@ export function setTenantSuspendedHandler(fn: ((notice: TenantSuspensionNotice) 
   tenantSuspendedHandler = fn;
 }
 
-function readStoredAuthSession(): AuthSessionInfo | null {
+function readCachedAuthSession(): AuthSessionInfo | null {
   if (memoryAuthSession) {
-    if (Date.parse(memoryAuthSession.expiresAt) > Date.now()) {
+    if (!memoryAuthSession.expiresAt || Date.parse(memoryAuthSession.expiresAt) > Date.now()) {
       return memoryAuthSession;
     }
     memoryAuthSession = null;
   }
-  try {
-    const raw = window.localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as AuthSessionInfo;
-    if (
-      parsed &&
-      typeof parsed.token === 'string' &&
-      parsed.expiresAt &&
-      Date.parse(parsed.expiresAt) > Date.now() &&
-      parsed.user
-    ) {
-      memoryAuthSession = parsed;
-      return parsed;
-    }
-    window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
-  } catch {
-    // ignore storage errors
-  }
   return null;
 }
 
-function writeStoredAuthSession(session: AuthSessionInfo | null) {
+function writeCachedAuthSession(session: AuthSessionInfo | null) {
   memoryAuthSession = session;
-  try {
-    if (session) {
-      window.localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(session));
-    } else {
-      window.localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
 }
 
 function isPrivilegedRole(role: UserRole): boolean {
@@ -183,44 +206,12 @@ export function isGroupDirectorRoleClient(role?: UserRole): boolean {
   return role === 'Group Director';
 }
 
-function readDevRestoreSession(): AuthSessionInfo | null {
-  try {
-    const raw = window.localStorage.getItem(DEV_RESTORE_SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as AuthSessionInfo;
-    if (
-      parsed &&
-      typeof parsed.token === 'string' &&
-      parsed.expiresAt &&
-      Date.parse(parsed.expiresAt) > Date.now() &&
-      parsed.user
-    ) {
-      return parsed;
-    }
-    window.localStorage.removeItem(DEV_RESTORE_SESSION_STORAGE_KEY);
-  } catch {
-    // ignore storage errors
-  }
-  return null;
-}
-
-function writeDevRestoreSession(session: AuthSessionInfo | null) {
-  try {
-    if (session) {
-      window.localStorage.setItem(DEV_RESTORE_SESSION_STORAGE_KEY, JSON.stringify(session));
-    } else {
-      window.localStorage.removeItem(DEV_RESTORE_SESSION_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
 async function apiRequest<T>(
   url: string,
   options: RequestInit & { tenantId?: string; skipAuth?: boolean } = {}
 ): Promise<T> {
   const { tenantId, headers, skipAuth, ...rest } = options;
+  const method = (rest.method || 'GET').toUpperCase();
   const mergedHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(headers as Record<string, string> | undefined),
@@ -228,16 +219,20 @@ async function apiRequest<T>(
   if (tenantId) {
     mergedHeaders['x-tenant-id'] = tenantId;
   }
-  if (!skipAuth && !mergedHeaders.Authorization && !mergedHeaders.authorization) {
-    const activeAuth = readStoredAuthSession();
-    if (activeAuth?.token) {
-      mergedHeaders.Authorization = `Bearer ${activeAuth.token}`;
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && !mergedHeaders['x-csrf-token']) {
+    const csrfToken = readCsrfCookieValue();
+    if (csrfToken) {
+      mergedHeaders['x-csrf-token'] = csrfToken;
     }
   }
-  const response = await fetch(url, {
+  const response = await fetch(resolveApiUrl(url), {
     ...rest,
+    credentials: 'include',
     headers: mergedHeaders,
   });
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const isJson = contentType.includes('application/json');
 
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
@@ -248,20 +243,24 @@ async function apiRequest<T>(
       accessExpiresAt?: string;
       tenantName?: string;
     } | null = null;
-    try {
-      errorPayload = (await response.json()) as {
-        error?: string;
-        code?: string;
-        suspensionReason?: string;
-        accessExpiresAt?: string;
-        tenantName?: string;
-      };
-      if (errorPayload?.error) message = errorPayload.error;
-    } catch {
-      // keep default message
+    if (isJson) {
+      try {
+        errorPayload = (await response.json()) as {
+          error?: string;
+          code?: string;
+          suspensionReason?: string;
+          accessExpiresAt?: string;
+          tenantName?: string;
+        };
+        if (errorPayload?.error) message = errorPayload.error;
+      } catch {
+        // keep default message
+      }
+    } else if (response.status === 404 || response.status === 405 || contentType.includes('text/html')) {
+      message = `Backend API server is unreachable on this host (HTTP ${response.status}). Static hosts like Cloudflare Pages only serve the frontend—deploy the full-stack server on Railway/Render or set VITE_API_BASE_URL to your backend URL.`;
     }
     if (response.status === 401 && !skipAuth) {
-      writeStoredAuthSession(null);
+      writeCachedAuthSession(null);
       unauthorizedHandler?.();
     } else if (
       response.status === 403 &&
@@ -278,6 +277,11 @@ async function apiRequest<T>(
     }
     throw new Error(message);
   }
+  if (!isJson && contentType.includes('text/html')) {
+    throw new Error(
+      'Backend API server is unreachable on this host (received HTML instead of JSON). Static hosts like Cloudflare Pages only serve the frontend—deploy the full-stack server on Railway/Render or set VITE_API_BASE_URL to your backend URL.'
+    );
+  }
   return (await response.json()) as T;
 }
 
@@ -285,7 +289,7 @@ async function adminApiRequest<T>(
   url: string,
   options: RequestInit & { tenantId?: string } = {}
 ): Promise<T> {
-  const activeAuth = readStoredAuthSession();
+  const activeAuth = readCachedAuthSession();
   if (!activeAuth) {
     throw new Error('Authentication required. Please sign in.');
   }
@@ -299,7 +303,7 @@ async function devApiRequest<T>(
   url: string,
   options: RequestInit & { tenantId?: string } = {}
 ): Promise<T> {
-  const activeAuth = readStoredAuthSession();
+  const activeAuth = readCachedAuthSession();
   if (!activeAuth) {
     throw new Error('Developer authentication required.');
   }
@@ -316,16 +320,11 @@ async function devApiRequest<T>(
 
 export const saasApi = {
   getPersistedAuthSession(): AuthSessionInfo | null {
-    return readStoredAuthSession();
-  },
-
-  hasDevRestoreSession(): boolean {
-    return Boolean(readDevRestoreSession());
+    return readCachedAuthSession();
   },
 
   clearAuthSession() {
-    writeStoredAuthSession(null);
-    writeDevRestoreSession(null);
+    writeCachedAuthSession(null);
   },
 
   getAuthSchools() {
@@ -340,7 +339,7 @@ export const saasApi = {
       skipAuth: true,
       body: JSON.stringify(payload),
     });
-    writeStoredAuthSession(session);
+    writeCachedAuthSession(session);
     return session;
   },
 
@@ -359,72 +358,121 @@ export const saasApi = {
       skipAuth: true,
       body: JSON.stringify(payload),
     });
-    writeStoredAuthSession(session);
+    writeCachedAuthSession(session);
     return session;
   },
 
   async registerTenantAndAdmin(payload: {
     schoolName: string;
-    emailDomain: string;
-    location: string;
-    curriculum: string;
+    emailDomain?: string;
+    location?: string;
+    curriculum?: string;
     academicYear?: string;
     currentTerm?: string;
-    currency: CurrencyCode;
-    plan?: TenantPlan;
+    currency?: CurrencyCode;
     fullName: string;
     email: string;
-    password: string;
-    branding?: Partial<TenantBranding>;
-  }): Promise<AuthSessionInfo> {
-    const session = await apiRequest<AuthSessionInfo>('/api/auth/register-tenant', {
+    phone?: string;
+    captchaToken: string;
+  }): Promise<{
+    ok: boolean;
+    pendingApproval: boolean;
+    emailVerificationRequired: boolean;
+    tenantId: string;
+    tenantName: string;
+    status: TenantStatus;
+    plan: TenantPlan;
+    message: string;
+  }> {
+    return apiRequest('/api/auth/register-tenant', {
       method: 'POST',
       skipAuth: true,
       body: JSON.stringify(payload),
     });
-    writeStoredAuthSession(session);
-    return session;
+  },
+
+  async getSetupStatus(): Promise<{
+    setupRequired: boolean;
+    setupTokenConfigured: boolean;
+  }> {
+    return apiRequest('/api/auth/setup-status', {
+      method: 'GET',
+      skipAuth: true,
+    });
+  },
+
+  async setupFirstAdmin(payload: {
+    setupToken: string;
+    fullName: string;
+    email: string;
+    password: string;
+  }): Promise<{
+    ok: boolean;
+    user: TenantUser;
+    message: string;
+  }> {
+    return apiRequest('/api/auth/setup-admin', {
+      method: 'POST',
+      skipAuth: true,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async verifyTenantRegistrationEmail(payload: {
+    token: string;
+    password: string;
+  }): Promise<{
+    ok: boolean;
+    tenantId: string;
+    tenantName: string;
+    status: TenantStatus;
+    emailVerified: boolean;
+    message: string;
+  }> {
+    return apiRequest('/api/auth/register-tenant/verify', {
+      method: 'POST',
+      skipAuth: true,
+      body: JSON.stringify(payload),
+    });
   },
 
   async verifyAuthSession(): Promise<AuthSessionInfo | null> {
-    const current = readStoredAuthSession();
-    if (!current) return null;
     try {
-      const refreshed = await apiRequest<{
-        user: TenantUser;
-        tenantName?: string;
-        emailDomain?: string;
-        impersonator?: ImpersonatorMeta;
-      }>('/api/auth/session');
-      const updated: AuthSessionInfo = {
-        ...current,
-        user: refreshed.user,
-        tenantName: refreshed.tenantName,
-        emailDomain: refreshed.emailDomain,
-        impersonator: refreshed.impersonator,
-      };
-      writeStoredAuthSession(updated);
-      return updated;
+      const refreshed = await apiRequest<AuthSessionInfo>('/api/auth/session', {
+        skipAuth: true,
+      });
+      if (!refreshed?.user) {
+        writeCachedAuthSession(null);
+        return null;
+      }
+      writeCachedAuthSession(refreshed);
+      return refreshed;
     } catch {
-      writeStoredAuthSession(null);
+      writeCachedAuthSession(null);
       return null;
     }
   },
 
   async logout() {
     try {
-      const current = readStoredAuthSession();
       await apiRequest<{ ok: boolean }>('/api/auth/logout', {
         method: 'POST',
         skipAuth: true,
-        // Present the token explicitly so the server can revoke it (skipAuth only disables 401 handling).
-        headers: current?.token ? { Authorization: `Bearer ${current.token}` } : undefined,
       });
     } catch {
       // ignore offline logout failures
     }
-    writeStoredAuthSession(null);
-    writeDevRestoreSession(null);
+    writeCachedAuthSession(null);
+  },
+
+  async logoutAllDevices() {
+    try {
+      await apiRequest<{ ok: boolean; revokedAll: boolean }>('/api/auth/logout-all', {
+        method: 'POST',
+      });
+    } finally {
+      writeCachedAuthSession(null);
+    }
   },
 
   async changePassword(payload: {
@@ -433,9 +481,10 @@ export const saasApi = {
   }): Promise<AuthSessionInfo> {
     const session = await apiRequest<AuthSessionInfo>('/api/auth/change-password', {
       method: 'POST',
+      skipAuth: true,
       body: JSON.stringify(payload),
     });
-    writeStoredAuthSession(session);
+    writeCachedAuthSession(session);
     return session;
   },
 
@@ -2326,7 +2375,7 @@ export const saasApi = {
     userId?: string;
     readOnly?: boolean;
   }): Promise<{ session: AuthSessionInfo; auditEntry: AdminAuditEntry }> {
-    const currentDevSession = readStoredAuthSession();
+    const currentDevSession = readCachedAuthSession();
     if (!currentDevSession || !isDeveloperRoleClient(currentDevSession.user.role)) {
       throw new Error('Developer authentication required to impersonate a school tenant.');
     }
@@ -2337,34 +2386,31 @@ export const saasApi = {
         body: JSON.stringify(payload),
       }
     );
-    writeDevRestoreSession(currentDevSession);
-    writeStoredAuthSession(result.session);
+    writeCachedAuthSession(result.session);
     return result;
   },
 
   async devExitImpersonation(): Promise<AuthSessionInfo | null> {
-    const active = readStoredAuthSession();
-    const restore = readDevRestoreSession();
-    writeDevRestoreSession(null);
-    if (!restore) {
-      return active;
-    }
-    writeStoredAuthSession(restore);
+    const active = readCachedAuthSession();
     try {
-      await apiRequest<{ auditEntry: AdminAuditEntry }>('/api/dev/impersonate/end', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${restore.token}`,
-        },
-        body: JSON.stringify({
-          tenantId: active?.user.tenantId,
-          targetEmail: active?.user.email,
-        }),
-      });
+      const res = await apiRequest<{ auditEntry: AdminAuditEntry; session?: AuthSessionInfo }>(
+        '/api/dev/impersonate/end',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            tenantId: active?.user.tenantId,
+            targetEmail: active?.user.email,
+          }),
+        }
+      );
+      if (res.session) {
+        writeCachedAuthSession(res.session);
+        return res.session;
+      }
     } catch {
-      // ignore offline audit termination errors
+      // fallback to verifyAuthSession below
     }
-    return restore;
+    return this.verifyAuthSession();
   },
 
   getDevAuditLogs(limit = 80) {
@@ -2392,16 +2438,14 @@ export const saasApi = {
   },
 
   async devExportDatabaseGz(tenantId?: string): Promise<{ blob: Blob; fileName: string }> {
-    const activeAuth = readStoredAuthSession();
+    const activeAuth = readCachedAuthSession();
     if (!activeAuth || activeAuth.impersonator || !isDeveloperRoleClient(activeAuth.user.role)) {
       throw new Error('Developer authentication required.');
     }
     const params = new URLSearchParams({ format: 'gz' });
     if (tenantId) params.set('tenantId', tenantId);
-    const response = await fetch(`/api/dev/database/export?${params.toString()}`, {
-      headers: {
-        Authorization: `Bearer ${activeAuth.token}`,
-      },
+    const response = await fetch(resolveApiUrl(`/api/dev/database/export?${params.toString()}`), {
+      credentials: 'include',
     });
     if (!response.ok) {
       let msg = `Database export failed (${response.status}).`;
@@ -2443,7 +2487,7 @@ export const saasApi = {
     restoredStudents: number;
     auditEntry: AdminAuditEntry;
   }> {
-    const activeAuth = readStoredAuthSession();
+    const activeAuth = readCachedAuthSession();
     if (!activeAuth || activeAuth.impersonator || !isDeveloperRoleClient(activeAuth.user.role)) {
       throw new Error('Developer authentication required.');
     }
@@ -2458,12 +2502,15 @@ export const saasApi = {
     }
     const query = mode ? `?mode=${mode}` : '';
     if (sendAsGzip) {
-      const response = await fetch(`/api/dev/database/restore${query}`, {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/gzip',
+      };
+      const csrfToken = readCsrfCookieValue();
+      if (csrfToken) headers['x-csrf-token'] = csrfToken;
+      const response = await fetch(resolveApiUrl(`/api/dev/database/restore${query}`), {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${activeAuth.token}`,
-          'Content-Type': 'application/gzip',
-        },
+        credentials: 'include',
+        headers,
         body: bodyBlob,
       });
       if (!response.ok) {
@@ -3000,17 +3047,15 @@ export const saasApi = {
 export function useTenantSocket(
   tenantId: string,
   onEvent: (event: WsServerEvent) => void,
-  authToken?: string
+  enabled = true
 ) {
   const [connected, setConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const onEventRef = useRef(onEvent);
   onEventRef.current = onEvent;
 
-  const effectiveToken = authToken || readStoredAuthSession()?.token || '';
-
   useEffect(() => {
-    if (!tenantId || !effectiveToken) {
+    if (!tenantId || !enabled) {
       setConnected(false);
       return;
     }
@@ -3019,17 +3064,16 @@ export function useTenantSocket(
     let retryDelay = 1000;
 
     function connect() {
-      if (!active || !tenantId || !effectiveToken) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
+      if (!active || !tenantId || !enabled) return;
+      // Browser sends the HttpOnly session cookie automatically on same-origin handshake.
+      const socket = new WebSocket(resolveWsUrl());
       wsRef.current = socket;
 
       socket.onopen = () => {
         if (!active) return;
         setConnected(true);
         retryDelay = 1000;
-        // Authenticate with the first frame (tokens are never sent in the URL).
-        socket.send(JSON.stringify({ type: 'auth', token: effectiveToken, tenantId }));
+        socket.send(JSON.stringify({ type: 'subscribe', tenantId }));
       };
 
       socket.onmessage = (evt) => {
@@ -3062,13 +3106,13 @@ export function useTenantSocket(
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, [Boolean(tenantId), effectiveToken]);
+  }, [Boolean(tenantId), enabled]);
 
   useEffect(() => {
-    if (tenantId && effectiveToken && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+    if (tenantId && enabled && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'subscribe', tenantId }));
     }
-  }, [tenantId, effectiveToken]);
+  }, [tenantId, enabled]);
 
   return { connected };
 }

@@ -1,0 +1,10 @@
+node_modules
+dist
+data
+seed-snapshots
+.vercel
+.git
+*.log
+.env
+.env.*
+!.env.example

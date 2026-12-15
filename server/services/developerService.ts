@@ -48,7 +48,7 @@ function parseDeveloperPlan(raw?: string): TenantPlan | undefined {
   }
   return normalizeTenantPlan(raw);
 }
-const ALLOWED_STATUSES = new Set<TenantStatus>(['Active', 'Trial', 'Suspended']);
+const ALLOWED_STATUSES = new Set<TenantStatus>(['Pending', 'Active', 'Trial', 'Suspended']);
 const ALLOWED_CYCLES = new Set<SubscriptionCycle>(['Monthly', 'Annual']);
 const ALLOWED_CURRENCIES = new Set<CurrencyCode>(['KES', 'USD']);
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/;
@@ -279,6 +279,7 @@ export class PlatformDeveloperService {
       currency,
       plan,
       status,
+      createdVia: 'developer',
       learnerCap,
       subscriptionCycle,
       renewalDate: raw.renewalDate,
@@ -607,6 +608,66 @@ export class PlatformDeveloperService {
     return { tenant: updated, auditEntry };
   }
 
+  listSelfRegisteredTenants(actor: TenantUser) {
+    this.assertDeveloperActor(actor);
+    return this.store.listSelfRegisteredTenants();
+  }
+
+  approvePendingTenant(
+    actor: TenantUser,
+    tenantId: string,
+    payload: { plan?: TenantPlan; notes?: string; allowUnverifiedEmail?: boolean } = {}
+  ): { tenant: Tenant; auditEntry: AdminAuditEntry } {
+    const verified = this.assertDeveloperActor(actor);
+    const parsedPlan = parseDeveloperPlan(payload.plan);
+    const updated = this.store.approvePendingTenant(tenantId, {
+      approvedBy: verified.email,
+      plan: parsedPlan,
+      notes: payload.notes,
+      allowUnverifiedEmail: payload.allowUnverifiedEmail,
+    });
+    const auditEntry = this.recordAudit(
+      verified,
+      'APPROVE_TENANT',
+      updated.id,
+      updated.name,
+      `Approved self-registered tenant ${updated.name} on ${updated.plan} tier.${payload.notes ? ` Notes: ${payload.notes.trim()}` : ''}`
+    );
+    return { tenant: updated, auditEntry };
+  }
+
+  bulkSuspendTenants(
+    actor: TenantUser,
+    tenantIds: string[],
+    reason: string
+  ): { suspendedIds: string[]; auditEntries: AdminAuditEntry[] } {
+    const verified = this.assertDeveloperActor(actor);
+    const cleanIds = Array.from(new Set(tenantIds.map((id) => String(id || '').trim()).filter(Boolean)));
+    if (cleanIds.length === 0) {
+      throw new ConflictError('Provide at least one tenant ID to suspend.', 400);
+    }
+    const auditEntries: AdminAuditEntry[] = [];
+    const suspendedIds: string[] = [];
+    for (const tid of cleanIds) {
+      const updated = this.store.updateTenantLifecycle(tid, {
+        status: 'Suspended',
+        suspensionReason: reason.trim() || 'Suspended during self-registration audit.',
+        suspendedBy: verified.email,
+      });
+      suspendedIds.push(updated.id);
+      auditEntries.push(
+        this.recordAudit(
+          verified,
+          'KILL_SWITCH_SUSPEND',
+          updated.id,
+          updated.name,
+          `BULK SUSPEND: ${updated.name}. Reason: ${updated.suspensionReason}`
+        )
+      );
+    }
+    return { suspendedIds, auditEntries };
+  }
+
   listImpersonationTargets(actor: TenantUser): DevImpersonationTarget[] {
     this.assertDeveloperActor(actor);
     const allUsers = this.store.listAllUsers();
@@ -624,7 +685,13 @@ export class PlatformDeveloperService {
   async startImpersonation(
     actor: TenantUser,
     payload: { tenantId: string; userId?: string; readOnly?: boolean }
-  ): Promise<{ session: AuthSessionInfo; auditEntry: AdminAuditEntry }> {
+  ): Promise<{
+    session: AuthSessionInfo;
+    token: string;
+    sid: string;
+    expiresAt: string;
+    auditEntry: AdminAuditEntry;
+  }> {
     const verified = this.assertDeveloperActor(actor);
     const tenant = this.store.getTenantById(payload.tenantId);
     const tenantUsers = this.store.listUsersForTenant(tenant.id).filter((u) => u.status === 'Active');
@@ -672,10 +739,18 @@ export class PlatformDeveloperService {
       startedAt: new Date().toISOString(),
     };
 
-    const session = createUserSessionToken(targetUser, {
+    const issued = createUserSessionToken(targetUser, {
       tenantName: tenant.name,
       emailDomain: tenant.emailDomain || deriveSchoolEmailDomain(tenant.slug),
       impersonator,
+    });
+    this.store.registerSessionRecord({
+      sid: issued.sid,
+      userId: targetUser.id,
+      tenantId: tenant.id,
+      createdAt: new Date().toISOString(),
+      expiresAt: issued.expiresAt,
+      impersonatedBy: impersonator,
     });
 
     const auditEntry = this.recordAudit(
@@ -686,7 +761,13 @@ export class PlatformDeveloperService {
       `Started ${readOnly ? 'Read-Only' : 'Full Support'} impersonation as ${targetUser.fullName} (${targetUser.email}, ${targetUser.role}) at ${tenant.name}.`
     );
 
-    return { session, auditEntry };
+    return {
+      session: issued.session,
+      token: issued.token,
+      sid: issued.sid,
+      expiresAt: issued.expiresAt,
+      auditEntry,
+    };
   }
 
   stopImpersonation(

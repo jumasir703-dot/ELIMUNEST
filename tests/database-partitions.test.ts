@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import request from 'supertest';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { app, store } from '../server';
+import { loginAs } from './helpers/authTestHelper';
 import {
   decodePartitionFromKv,
   encodePartitionForKv,
@@ -24,8 +24,11 @@ describe('Lossless Per-Tenant Partitioning, Compressed Snapshots & Transfer Safe
     await store.ensureInitialized();
   });
 
+  let devCredPassword = '';
+
   beforeEach(async () => {
-    await store.resetForTests({ empty: false, includeLargeTenants: false });
+    const { devCredentials } = await store.resetForTests({ empty: false, includeLargeTenants: false });
+    devCredPassword = devCredentials.find((c) => c.role === 'Developer')!.password;
   });
 
   it('losslessly partitions and reassembles all 12 tenants (12k+ students) and writes Git-friendly <1MB gzip shards', async () => {
@@ -83,17 +86,18 @@ describe('Lossless Per-Tenant Partitioning, Compressed Snapshots & Transfer Safe
   }, 30_000);
 
   it('supports compressed .json.gz full export/restore and single-tenant merge without losing other tenants', async () => {
-    const devLogin = await request(app).post('/api/auth/login').send({
-      email: 'developer@elimunest.platform',
-      password: process.env.DEVELOPER_BOOTSTRAP_PASSWORD || 'ElimuDev2026!',
-    });
-    expect(devLogin.status).toBe(200);
-    const token = devLogin.body.token as string;
+    const devLogin = await loginAs(
+      app,
+      'developer@elimunest.platform',
+      devCredPassword,
+      'DevPartitionsStrong2026!'
+    );
+    expect(devLogin.res.status).toBe(200);
+    const devClient = devLogin.client;
 
     // 1. Export compressed full snapshot (.json.gz)
-    const gzExportRes = await request(app)
+    const gzExportRes = await devClient
       .get('/api/dev/database/export?format=gz')
-      .set('Authorization', `Bearer ${token}`)
       .buffer(true)
       .parse((res, cb) => {
         const chunks: Buffer[] = [];
@@ -106,18 +110,15 @@ describe('Lossless Per-Tenant Partitioning, Compressed Snapshots & Transfer Safe
     expect(decompressed.state.tenants.length).toBe(3);
 
     // 2. Export a single portable tenant snapshot (Oakridge) and modify Westfield locally
-    const singleTenantRes = await request(app)
-      .get('/api/dev/database/export?tenantId=tenant-oakridge')
-      .set('Authorization', `Bearer ${token}`);
+    const singleTenantRes = await devClient.get('/api/dev/database/export?tenantId=tenant-oakridge');
     expect(singleTenantRes.status).toBe(200);
     expect(singleTenantRes.body.kind).toBe('elimunest-tenant-snapshot');
     expect(singleTenantRes.body.tenantPartition.tenant.id).toBe('tenant-oakridge');
 
     // Merge-restore the gzipped Oakridge snapshot: Westfield and St. Jude must remain intact
     const singleGz = gzipSync(Buffer.from(JSON.stringify(singleTenantRes.body), 'utf-8'));
-    const mergeRes = await request(app)
+    const mergeRes = await devClient
       .post('/api/dev/database/restore')
-      .set('Authorization', `Bearer ${token}`)
       .set('Content-Type', 'application/gzip')
       .send(singleGz);
     expect(mergeRes.status).toBe(200);

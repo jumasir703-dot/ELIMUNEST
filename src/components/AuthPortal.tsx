@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   KeyRound,
   Moon,
   Phone,
+  ShieldCheck,
   Sun,
 } from 'lucide-react';
 import { saasApi } from '../lib/api';
@@ -24,7 +25,7 @@ interface AuthPortalProps {
   onAuthenticated: (session: AuthSessionInfo) => void;
 }
 
-type AuthPortalView = 'signin' | 'forgot-request' | 'forgot-verify';
+type AuthPortalView = 'signin' | 'forgot-request' | 'forgot-verify' | 'first-run-setup';
 
 export function AuthPortal({
   darkMode,
@@ -38,6 +39,33 @@ export function AuthPortal({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [setupTokenConfigured, setSetupTokenConfigured] = useState(true);
+
+  // First-run production administrator claim state
+  const [setupToken, setSetupToken] = useState('');
+  const [setupFullName, setSetupFullName] = useState('');
+  const [setupEmail, setSetupEmail] = useState('');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    saasApi
+      .getSetupStatus()
+      .then((res) => {
+        if (!active) return;
+        setSetupTokenConfigured(res.setupTokenConfigured);
+        if (res.setupRequired) {
+          setView('first-run-setup');
+        }
+      })
+      .catch(() => {
+        // Keep signin view if status probe is unavailable
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Phone-authenticated password reset state
   const [resetEmail, setResetEmail] = useState('');
@@ -168,6 +196,8 @@ export function AuthPortal({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {view === 'signin'
                 ? 'Account Sign In'
+                : view === 'first-run-setup'
+                ? 'Initial Platform Admin Setup'
                 : 'Reset Forgotten Password'}
             </p>
           </div>
@@ -430,6 +460,152 @@ export function AuthPortal({
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Change Phone or Email
+            </button>
+          </form>
+        )}
+
+        {view === 'first-run-setup' && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setErrorMsg(null);
+              const pwErr = validatePasswordStrength(setupPassword);
+              if (pwErr) {
+                setErrorMsg(pwErr);
+                return;
+              }
+              if (setupPassword !== setupConfirmPassword) {
+                setErrorMsg('Passwords do not match.');
+                return;
+              }
+              setSubmitting(true);
+              try {
+                const res = await saasApi.setupFirstAdmin({
+                  setupToken: setupToken.trim(),
+                  fullName: setupFullName.trim(),
+                  email: setupEmail.trim().toLowerCase(),
+                  password: setupPassword,
+                });
+                setEmail(res.user.email);
+                setPassword('');
+                setSetupToken('');
+                setSetupPassword('');
+                setSetupConfirmPassword('');
+                setSuccessMsg(res.message);
+                setView('signin');
+              } catch (err) {
+                setErrorMsg(err instanceof Error ? err.message : 'Unable to complete initial setup.');
+              } finally {
+                setSubmitting(false);
+              }
+            }}
+            className="mt-6 space-y-4"
+          >
+            <div className="rounded-lg border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-900 dark:border-blue-900/60 dark:bg-blue-950/30 dark:text-blue-200">
+              <p className="font-semibold">Claim First Platform Administrator</p>
+              <p className="mt-0.5 text-[11px]">
+                {setupTokenConfigured
+                  ? 'Enter your deployment FIRST_RUN_SETUP_TOKEN to create the initial platform administrator account.'
+                  : 'Set FIRST_RUN_SETUP_TOKEN (minimum 24 characters) in your hosting environment variables to unlock initial setup.'}
+              </p>
+            </div>
+
+            <div>
+              <label htmlFor="setup-token" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                First-Run Setup Token
+              </label>
+              <input
+                id="setup-token"
+                type="password"
+                required
+                value={setupToken}
+                onChange={(e) => setSetupToken(e.target.value)}
+                placeholder="Paste FIRST_RUN_SETUP_TOKEN"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 font-mono text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="setup-fullname" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Full Name
+              </label>
+              <input
+                id="setup-fullname"
+                type="text"
+                required
+                value={setupFullName}
+                onChange={(e) => setSetupFullName(e.target.value)}
+                placeholder="Platform Administrator"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="setup-email" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Administrator Email
+              </label>
+              <input
+                id="setup-email"
+                type="email"
+                required
+                value={setupEmail}
+                onChange={(e) => setSetupEmail(e.target.value)}
+                placeholder="admin@yourdomain.ac.ke"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="setup-password" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Password (min {PASSWORD_MIN_LENGTH} chars, letter + number)
+              </label>
+              <input
+                id="setup-password"
+                type="password"
+                required
+                minLength={PASSWORD_MIN_LENGTH}
+                value={setupPassword}
+                onChange={(e) => setSetupPassword(e.target.value)}
+                placeholder="Create a strong password"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="setup-confirm" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Confirm Password
+              </label>
+              <input
+                id="setup-confirm"
+                type="password"
+                required
+                minLength={PASSWORD_MIN_LENGTH}
+                value={setupConfirmPassword}
+                onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                placeholder="Confirm password"
+                className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={submitting || !setupTokenConfigured}
+              className="inline-flex w-full items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
+            >
+              <ShieldCheck className="h-4 w-4" />
+              <span>{submitting ? 'Configuring admin...' : 'Create Platform Administrator'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMsg(null);
+                setView('signin');
+              }}
+              className="inline-flex w-full items-center justify-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Back to Sign In
             </button>
           </form>
         )}

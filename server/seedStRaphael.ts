@@ -46,7 +46,11 @@ import {
   type TenantUser,
   type TimetableSlot,
 } from '../src/shared/types.ts';
-import { hashPassword } from './middleware/adminAuth.ts';
+import {
+  assertNonProductionSeeding,
+  generateOneTimePassword,
+  hashPassword,
+} from './middleware/adminAuth.ts';
 import {
   buildDefaultAcademicsForTenant,
   buildDefaultProgressiveReportsForTenant,
@@ -66,16 +70,6 @@ export interface StRaphaelCredential {
   role: string;
   password: string;
 }
-
-export const ST_RAPHAEL_DEFAULT_PASSWORDS: Record<string, string> = {
-  'juma.j@straphael.ac.ke': 'StRaphaelAdmin2026!',
-  'grace.wanjiku@straphael.ac.ke': 'StRaphaelReg2026!',
-  'bursar@straphael.ac.ke': 'StRaphaelBursar2026!',
-  'meshack.kipkoech@straphael.ac.ke': 'StRaphaelBudget2026!',
-  'tabitha.wanjala@straphael.ac.ke': 'StRaphaelTeach2026!',
-  'john.kiprotich@straphael.ac.ke': 'StRaphaelTeach2026!',
-  'parent.kamau@straphael.ac.ke': 'StRaphaelParent2026!',
-};
 
 const ST_RAPHAEL_GRADES = [
   'Playgroup',
@@ -427,6 +421,7 @@ export async function buildStRaphaelSeedData(
   helpers: StRaphaelSeedHelpers,
   options?: { mustChangePassword?: boolean }
 ): Promise<StRaphaelSeedBundle> {
+  assertNonProductionSeeding('buildStRaphaelSeedData');
   const tenantId = ST_RAPHAEL_TENANT_ID;
   const levelSubjects = buildDefaultLevelSubjectsMap();
   const levelWeeklyLessons = buildDefaultLevelWeeklyLessonsMap();
@@ -730,9 +725,9 @@ export async function buildStRaphaelSeedData(
   };
 
   // ---------------------------------------------------------------------------
-  // 4. St. Raphael Portal User Accounts (6 accounts with stable dev passwords)
+  // 4. St. Raphael Portal User Accounts (generated 1-time passwords; must change on login)
   // ---------------------------------------------------------------------------
-  const mustChange = Boolean(options?.mustChangePassword);
+  const mustChange = options?.mustChangePassword ?? true;
   const userSpecs: Array<{
     id: string;
     fullName: string;
@@ -798,7 +793,7 @@ export async function buildStRaphaelSeedData(
   const users: StRaphaelStoredUser[] = [];
   const credentials: StRaphaelCredential[] = [];
   for (const spec of userSpecs) {
-    const pw = ST_RAPHAEL_DEFAULT_PASSWORDS[spec.email] || 'StRaphaelPass2026!';
+    const pw = generateOneTimePassword();
     const moduleAccess = getDefaultModuleAccessForTenantRole(tenant, spec.role, spec.customRoleId);
     const allowedModules = [...(DEFAULT_ROLE_MODULES[spec.role] || ['analytics'])];
     users.push({
@@ -1886,6 +1881,7 @@ export function upgradeExistingStRaphaelIfNeeded(
   state: DatabaseState,
   helpers: Pick<StRaphaelSeedHelpers, 'statutorySchedules' | 'computeStatutoryDeductions'>
 ): boolean {
+  assertNonProductionSeeding('upgradeExistingStRaphaelIfNeeded');
   const tenant = state.tenants.find((t) => t.id === ST_RAPHAEL_TENANT_ID);
   if (!tenant) return false;
   if (

@@ -47,7 +47,11 @@ import {
   type TimetableSlot,
   type WhatsAppDispatchRecord,
 } from '../src/shared/types.ts';
-import { hashPasswordSync } from './middleware/adminAuth.ts';
+import {
+  assertNonProductionSeeding,
+  generateOneTimePassword,
+  hashPasswordSync,
+} from './middleware/adminAuth.ts';
 import { solveTimetable, type SolverDay } from './lib/timetableSolver.ts';
 import {
   buildDefaultAcademicsForTenant,
@@ -596,107 +600,6 @@ export const TWELVE_SCHOOL_SPECS: readonly TwelveSchoolSpec[] = [
 export const TWELVE_SCHOOL_IDS = TWELVE_SCHOOL_SPECS.map((s) => s.id);
 export const NEW_FIVE_SCHOOL_IDS = TWELVE_SCHOOL_SPECS.filter((s) => s.isNewSchool).map((s) => s.id);
 
-export const TWELVE_SCHOOL_DEFAULT_PASSWORDS: Record<string, string> = {
-  // Existing 4 core schools
-  'david.chen@westfield.ac.ke': 'WestfieldAdmin2026!',
-  'elena.morales@westfield.ac.ke': 'WestfieldBursar2026!',
-  'lucy.mwamburi@westfield.ac.ke': 'WestfieldReg2026!',
-  'hassan.abdalla@westfield.ac.ke': 'WestfieldBudget2026!',
-  'r.foster@westfield.edu': 'WestfieldTeach2026!',
-  't.brooks@westfield.edu': 'WestfieldTeach2026!',
-  'parent.omar@westfield.ac.ke': 'WestfieldParent2026!',
-
-  'helena.vance@oakridge.ac.ke': 'OakridgeAdmin2026!',
-  'mary.wanjiru@oakridge.ac.ke': 'OakridgeBursar2026!',
-  'kamau.njoroge@oakridge.ac.ke': 'OakridgeTeach2026!',
-  'grace.admissions@oakridge.ac.ke': 'OakridgeReg2026!',
-  'a.odhiambo@oakridge.ac.ke': 'OakridgeTeach2026!',
-  'nicholas.mutua@oakridge.ac.ke': 'OakridgeBudget2026!',
-  'parent.kamau@oakridge.ac.ke': 'OakridgeParent2026!',
-
-  'arthur.pendelton@stjude.ac.ke': 'StJudeAdmin2026!',
-  'priya.nair@stjude.ac.ke': 'StJudeTeach2026!',
-  'irene.atieno@stjude.ac.ke': 'StJudeReg2026!',
-  'bursar@stjude.ac.ke': 'StJudeBursar2026!',
-  'veronica.onyango@stjude.ac.ke': 'StJudeBudget2026!',
-  'o.grant@stjude.ac.uk': 'StJudeTeach2026!',
-  'parent.akinyi@stjude.ac.ke': 'StJudeParent2026!',
-
-  'juma.j@straphael.ac.ke': 'StRaphaelAdmin2026!',
-  'grace.wanjiku@straphael.ac.ke': 'StRaphaelReg2026!',
-  'bursar@straphael.ac.ke': 'StRaphaelBursar2026!',
-  'meshack.kipkoech@straphael.ac.ke': 'StRaphaelBudget2026!',
-  'tabitha.wanjala@straphael.ac.ke': 'StRaphaelTeach2026!',
-  'john.kiprotich@straphael.ac.ke': 'StRaphaelTeach2026!',
-  'parent.kamau@straphael.ac.ke': 'StRaphaelParent2026!',
-
-  // 3 previously distributed schools
-  'amina.hassan@mombasahorizon.ac.ke': 'HorizonAdmin2026!',
-  'salim.bakari@mombasahorizon.ac.ke': 'HorizonReg2026!',
-  'bursar@mombasahorizon.ac.ke': 'HorizonBursar2026!',
-  'rashid.omar@mombasahorizon.ac.ke': 'HorizonBudget2026!',
-  'halima.swaleh@mombasahorizon.ac.ke': 'HorizonTeach2026!',
-  'david.katana@mombasahorizon.ac.ke': 'HorizonTeach2026!',
-  'parent.kamau@mombasahorizon.ac.ke': 'HorizonParent2026!',
-
-  'george.odhiambo@kisumulakeside.ac.ke': 'LakesideAdmin2026!',
-  'caroline.achieng@kisumulakeside.ac.ke': 'LakesideReg2026!',
-  'bursar@kisumulakeside.ac.ke': 'LakesideBursar2026!',
-  'pamela.anyango@kisumulakeside.ac.ke': 'LakesideBudget2026!',
-  'millicent.akinyi@kisumulakeside.ac.ke': 'LakesideTeach2026!',
-  'victor.omondi@kisumulakeside.ac.ke': 'LakesideTeach2026!',
-  'parent.kamau@kisumulakeside.ac.ke': 'LakesideParent2026!',
-
-  'daniel.kipchirchir@eldorethighland.ac.ke': 'HighlandAdmin2026!',
-  'mercy.chebet@eldorethighland.ac.ke': 'HighlandReg2026!',
-  'bursar@eldorethighland.ac.ke': 'HighlandBursar2026!',
-  'joyce.jepkosgei@eldorethighland.ac.ke': 'HighlandBudget2026!',
-  'esther.chepkoech@eldorethighland.ac.ke': 'HighlandTeach2026!',
-  'caleb.kiprop@eldorethighland.ac.ke': 'HighlandTeach2026!',
-  'parent.kamau@eldorethighland.ac.ke': 'HighlandParent2026!',
-
-  // 5 New schools
-  'francis.gachagua@nyerisenior.ac.ke': 'NyeriAdmin2026!',
-  'purity.wambui@nyerisenior.ac.ke': 'NyeriReg2026!',
-  'bursar@nyerisenior.ac.ke': 'NyeriBursar2026!',
-  'margaret.nyaguthii@nyerisenior.ac.ke': 'NyeriBudget2026!',
-  'dennis.mwangi@nyerisenior.ac.ke': 'NyeriTeach2026!',
-  'faith.wanjiku@nyerisenior.ac.ke': 'NyeriTeach2026!',
-  'parent.maina@nyerisenior.ac.ke': 'NyeriParent2026!',
-
-  'elijah.koech@riftsenior.ac.ke': 'RiftAdmin2026!',
-  'lydia.cherono@riftsenior.ac.ke': 'RiftReg2026!',
-  'bursar@riftsenior.ac.ke': 'RiftBursar2026!',
-  'sharon.chemutai@riftsenior.ac.ke': 'RiftBudget2026!',
-  'moses.kipkemoi@riftsenior.ac.ke': 'RiftTeach2026!',
-  'naomi.njeri@riftsenior.ac.ke': 'RiftTeach2026!',
-  'parent.kimutai@riftsenior.ac.ke': 'RiftParent2026!',
-
-  'mutiso.nzioka@machakoshills.ac.ke': 'MachakosAdmin2026!',
-  'agnes.mueni@machakoshills.ac.ke': 'MachakosReg2026!',
-  'bursar@machakoshills.ac.ke': 'MachakosBursar2026!',
-  'sylvia.ndunge@machakoshills.ac.ke': 'MachakosBudget2026!',
-  'catherine.kavata@machakoshills.ac.ke': 'MachakosTeach2026!',
-  'leonard.kioko@machakoshills.ac.ke': 'MachakosTeach2026!',
-  'parent.mwikali@machakoshills.ac.ke': 'MachakosParent2026!',
-
-  'beatrice.njoki@thikaplains.ac.ke': 'ThikaAdmin2026!',
-  'hannah.wambura@thikaplains.ac.ke': 'ThikaReg2026!',
-  'bursar@thikaplains.ac.ke': 'ThikaBursar2026!',
-  'simon.mungai@thikaplains.ac.ke': 'ThikaBudget2026!',
-  'eunice.waithera@thikaplains.ac.ke': 'ThikaTeach2026!',
-  'vincent.njuguna@thikaplains.ac.ke': 'ThikaTeach2026!',
-  'parent.wangari@thikaplains.ac.ke': 'ThikaParent2026!',
-
-  'jared.omwenga@kisiimeadows.ac.ke': 'KisiiAdmin2026!',
-  'damaris.kemunto@kisiimeadows.ac.ke': 'KisiiReg2026!',
-  'bursar@kisiimeadows.ac.ke': 'KisiiBursar2026!',
-  'rose.moraa@kisiimeadows.ac.ke': 'KisiiBudget2026!',
-  'dorcas.kwamboka@kisiimeadows.ac.ke': 'KisiiTeach2026!',
-  'kenneth.mogaka@kisiimeadows.ac.ke': 'KisiiTeach2026!',
-  'parent.bosibori@kisiimeadows.ac.ke': 'KisiiParent2026!',
-};
-
 const FEE_BY_GRADE: Record<string, { tuition: number; lab: number; ict: number; act: number }> = {
   Playgroup: { tuition: 14000, lab: 500, ict: 1000, act: 2500 },
   PP1: { tuition: 15500, lab: 500, ict: 1200, act: 2800 },
@@ -1004,6 +907,7 @@ export function distributeIntoTwelveSchoolsIfNeeded(
   state: DatabaseState,
   helpers: TwelveSchoolSeedHelpers
 ): { changed: boolean; credentials: TwelveSchoolCredential[] } {
+  assertNonProductionSeeding('distributeIntoTwelveSchoolsIfNeeded');
   const hasLargeSeedContext = state.tenants.some(
     (t) =>
       t.id === ST_RAPHAEL_TENANT_ID ||
@@ -1498,7 +1402,7 @@ export function distributeIntoTwelveSchoolsIfNeeded(
 
     for (const uSpec of userSpecs) {
       const emailKey = uSpec.email.toLowerCase();
-      const pw = TWELVE_SCHOOL_DEFAULT_PASSWORDS[emailKey] || 'SchoolPass2026!';
+      const pw = generateOneTimePassword();
       credentials.push({
         email: uSpec.email,
         role: `${uSpec.role} (${spec.name})`,

@@ -1,6 +1,14 @@
-import * as XLSX from 'xlsx';
 import { getTenantInitials, normalizeHex } from './theme';
+import {
+  downloadExcelWorkbook,
+  readSpreadsheetFileSmart,
+  type BrandedWorkbookSheet,
+  type BrandedWorksheetData,
+} from './excelClient';
 import { DEFAULT_CURRENCY, type Tenant } from '../shared/types';
+
+export type { BrandedWorkbookSheet, BrandedWorksheetData };
+export { downloadExcelWorkbook, readSpreadsheetFileSmart };
 
 export interface TenantDocumentMeta {
   schoolName: string;
@@ -145,18 +153,17 @@ export function createBrandedAoaWorksheet(
   bodyAoa: Array<Array<string | number>>,
   optionsOrColWidths?: Array<number | { wch: number }> | BrandedWorksheetOptions,
   extraMeta: string[] = []
-): XLSX.WorkSheet {
+): BrandedWorksheetData {
   const { colWidths, mergedExtraMeta } = normalizeBrandedSheetArgs(
     optionsOrColWidths,
     extraMeta
   );
   const headerRows = buildTenantHeaderRowsForExcel(tenant, documentTitle, mergedExtraMeta);
   const combined: Array<Array<string | number>> = [...headerRows, ...bodyAoa];
-  const ws = XLSX.utils.aoa_to_sheet(combined);
-  if (colWidths && colWidths.length > 0) {
-    ws['!cols'] = colWidths;
-  }
-  return ws;
+  return {
+    rows: combined,
+    colWidths,
+  };
 }
 
 /**
@@ -171,7 +178,7 @@ export function createBrandedWorksheetFromObjects<
   records: T[],
   optionsOrColWidths?: Array<number | { wch: number }> | BrandedWorksheetOptions,
   extraMeta: string[] = []
-): XLSX.WorkSheet {
+): BrandedWorksheetData {
   const { colWidths, mergedExtraMeta } = normalizeBrandedSheetArgs(
     optionsOrColWidths,
     extraMeta
@@ -187,7 +194,7 @@ export function createBrandedWorksheetFromObjects<
     );
   }
   const columns = Object.keys(records[0]);
-  const dataRows = records.map((rec) =>
+  const dataRows: Array<Array<string | number>> = records.map((rec) =>
     columns.map((col) => {
       const val = rec[col];
       if (val === null || val === undefined) return '';
@@ -196,55 +203,17 @@ export function createBrandedWorksheetFromObjects<
       return String(val);
     })
   );
-  const ws = XLSX.utils.aoa_to_sheet([...headerRows, columns, ...dataRows]);
-  if (colWidths && colWidths.length > 0) {
-    ws['!cols'] = colWidths;
-  } else {
-    ws['!cols'] = columns.map((c) => ({ wch: Math.max(14, Math.min(34, c.length + 6)) }));
-  }
-  return ws;
+  return {
+    rows: [...headerRows, columns, ...dataRows],
+    colWidths:
+      colWidths && colWidths.length > 0
+        ? colWidths
+        : columns.map((c) => ({ wch: Math.max(14, Math.min(34, c.length + 6)) })),
+  };
 }
 
 /**
- * Smart parser that handles both plain sheets (row 0 = headers) and
- * letterhead-prefixed Excel templates downloaded from elimuNest.
- */
-export function parseExcelSheetRowsSmart(
-  ws: XLSX.WorkSheet,
-  headerHints: string[] = ['student', 'invoice', 'reference', 'adm', 'channel', 'amount']
-): Array<Record<string, unknown>> {
-  const matrix = XLSX.utils.sheet_to_json<Array<string | number>>(ws, {
-    header: 1,
-    defval: '',
-  });
-  if (matrix.length === 0) return [];
-
-  let headerRowIdx = 0;
-  let bestScore = -1;
-  const maxScan = Math.min(12, matrix.length);
-  for (let i = 0; i < maxScan; i += 1) {
-    const row = matrix[i];
-    if (!Array.isArray(row)) continue;
-    const cells = row.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean);
-    if (cells.length < 3) continue;
-    let score = 0;
-    for (const hint of headerHints) {
-      if (cells.some((c) => c.includes(hint))) score += 1;
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      headerRowIdx = i;
-    }
-  }
-
-  return XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {
-    range: headerRowIdx,
-    defval: '',
-  });
-}
-
-/**
- * Converts a data URI logo (including SVG data URI) into a PNG data URI for jsPDF embedding.
+ * Converts a data URI logo into a PNG data URI for jsPDF embedding.
  */
 export async function loadLogoPngDataUrl(
   logoUrl: string,

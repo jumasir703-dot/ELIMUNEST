@@ -1731,7 +1731,7 @@ export function AdmissionsModule({
                     Choose CSV or Excel (.xlsx)
                     <input
                       type="file"
-                      accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                      accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                       onChange={handleImportFileSelected}
                       className="hidden"
                     />

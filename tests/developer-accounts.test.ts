@@ -1,9 +1,10 @@
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import { app, store } from '../server';
+import { loginAs, TestSessionClient } from './helpers/authTestHelper';
 
 describe('Developer Portal Account & Tenant Credential Management', () => {
-  let devToken = '';
+  let devClient: TestSessionClient;
 
   beforeAll(async () => {
     await store.ensureInitialized();
@@ -12,29 +13,19 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
   beforeEach(async () => {
     const { devCredentials } = await store.resetForTests({ empty: false });
     const devCred = devCredentials.find((c) => c.role === 'Developer')!;
-    const login = await request(app)
-      .post('/api/auth/login')
-      .send({ email: devCred.email, password: devCred.password });
-    expect(login.status).toBe(200);
-    const chg = await request(app)
-      .post('/api/auth/change-password')
-      .set('Authorization', `Bearer ${login.body.token}`)
-      .send({ currentPassword: devCred.password, newPassword: 'DevMasterPass2026!' });
-    expect(chg.status).toBe(200);
-    devToken = chg.body.token;
+    const login = await loginAs(app, devCred.email, devCred.password, 'DevMasterPass2026!');
+    expect(login.res.status).toBe(200);
+    devClient = login.client;
   });
 
   it('onboards a tenant with a custom initial admin password and maintains accounts & password resets', async () => {
-    const onboard = await request(app)
-      .post('/api/dev/tenants')
-      .set('Authorization', `Bearer ${devToken}`)
-      .send({
-        name: 'Rift Valley High',
-        emailDomain: 'riftvalley.ac.ke',
-        adminFullName: 'Joyce Mutai',
-        adminEmail: 'joyce.mutai@riftvalley.ac.ke',
-        adminPassword: 'RiftAdmin2026!',
-      });
+    const onboard = await devClient.post('/api/dev/tenants').send({
+      name: 'Rift Valley High',
+      emailDomain: 'riftvalley.ac.ke',
+      adminFullName: 'Joyce Mutai',
+      adminEmail: 'joyce.mutai@riftvalley.ac.ke',
+      adminPassword: 'RiftAdmin2026!',
+    });
     expect(onboard.status).toBe(201);
     expect(onboard.body.adminUser.email).toBe('joyce.mutai@riftvalley.ac.ke');
     expect(onboard.body.adminUser.oneTimePassword).toBe('RiftAdmin2026!');
@@ -42,36 +33,27 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
 
     const newTenantId = onboard.body.tenant.id;
 
-    // Tenant admin can log in directly with the assigned password
     const adminLogin = await request(app)
       .post('/api/auth/login')
       .send({ email: 'joyce.mutai@riftvalley.ac.ke', password: 'RiftAdmin2026!' });
     expect(adminLogin.status).toBe(200);
     expect(adminLogin.body.user.mustChangePassword).toBe(false);
 
-    // Developer can list tenant accounts and add a Bursar with custom password
-    const listRes = await request(app)
-      .get(`/api/dev/tenants/${newTenantId}/users`)
-      .set('Authorization', `Bearer ${devToken}`);
+    const listRes = await devClient.get(`/api/dev/tenants/${newTenantId}/users`);
     expect(listRes.status).toBe(200);
     expect(listRes.body.users).toHaveLength(1);
 
-    const addBursar = await request(app)
-      .post(`/api/dev/tenants/${newTenantId}/users`)
-      .set('Authorization', `Bearer ${devToken}`)
-      .send({
-        fullName: 'Bursar Rift',
-        email: 'bursar@riftvalley.ac.ke',
-        role: 'Bursar',
-        password: 'BursarRift2026!',
-      });
+    const addBursar = await devClient.post(`/api/dev/tenants/${newTenantId}/users`).send({
+      fullName: 'Bursar Rift',
+      email: 'bursar@riftvalley.ac.ke',
+      role: 'Bursar',
+      password: 'BursarRift2026!',
+    });
     expect(addBursar.status).toBe(201);
     expect(addBursar.body.oneTimePassword).toBe('BursarRift2026!');
 
-    // Reset Bursar password to a new custom password and verify old password no longer works
-    const resetRes = await request(app)
+    const resetRes = await devClient
       .post(`/api/dev/tenants/${newTenantId}/users/${addBursar.body.user.id}/reset-password`)
-      .set('Authorization', `Bearer ${devToken}`)
       .send({ newPassword: 'NewBursarPass2026!' });
     expect(resetRes.status).toBe(200);
     expect(resetRes.body.oneTimePassword).toBe('NewBursarPass2026!');
@@ -86,10 +68,8 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
       .send({ email: 'bursar@riftvalley.ac.ke', password: 'NewBursarPass2026!' });
     expect(newLogin.status).toBe(200);
 
-    // Disable & re-enable account
-    const disableRes = await request(app)
+    const disableRes = await devClient
       .patch(`/api/dev/tenants/${newTenantId}/users/${addBursar.body.user.id}/status`)
-      .set('Authorization', `Bearer ${devToken}`)
       .send({ status: 'Disabled' });
     expect(disableRes.status).toBe(200);
     expect(disableRes.body.user.status).toBe('Disabled');
@@ -101,29 +81,26 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
   });
 
   it('supports creating custom roles, customizing built-in roles, and provisioning staff with custom roles', async () => {
-    const onboard = await request(app)
-      .post('/api/dev/tenants')
-      .set('Authorization', `Bearer ${devToken}`)
-      .send({
-        name: 'Savanna View Academy',
-        emailDomain: 'savannaview.ac.ke',
-        adminFullName: 'Grace Achieng',
-        adminEmail: 'grace.achieng@savannaview.ac.ke',
-        adminPassword: 'SavannaAdmin2026!',
-      });
+    const onboard = await devClient.post('/api/dev/tenants').send({
+      name: 'Savanna View Academy',
+      emailDomain: 'savannaview.ac.ke',
+      adminFullName: 'Grace Achieng',
+      adminEmail: 'grace.achieng@savannaview.ac.ke',
+      adminPassword: 'SavannaAdmin2026!',
+    });
     expect(onboard.status).toBe(201);
     const tenantId = onboard.body.tenant.id;
 
-    const adminLogin = await request(app)
-      .post('/api/auth/login')
-      .send({ email: 'grace.achieng@savannaview.ac.ke', password: 'SavannaAdmin2026!' });
-    expect(adminLogin.status).toBe(200);
-    const adminToken = adminLogin.body.token;
+    const adminLogin = await loginAs(
+      app,
+      'grace.achieng@savannaview.ac.ke',
+      'SavannaAdmin2026!'
+    );
+    expect(adminLogin.res.status).toBe(200);
+    const adminClient = adminLogin.client;
 
-    // 1. Create a custom role
-    const createRole = await request(app)
+    const createRole = await adminClient
       .post('/api/auth/roles/custom')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         name: 'Deputy Principal',
@@ -135,10 +112,8 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
     const customRoleId = createRole.body.customRole.id;
     expect(createRole.body.customRole.name).toBe('Deputy Principal');
 
-    // 2. Provision a staff user assigned to the custom role
-    const createStaff = await request(app)
+    const createStaff = await adminClient
       .post('/api/auth/users')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         fullName: 'Peter Kamau',
@@ -157,17 +132,13 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
       'exams',
     ]);
 
-    // 3. Cannot delete an in-use custom role
-    const deleteBlocked = await request(app)
+    const deleteBlocked = await adminClient
       .delete(`/api/auth/roles/custom/${customRoleId}`)
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId);
     expect(deleteBlocked.status).toBe(409);
 
-    // 4. Update custom role & sync to existing users
-    const updateRole = await request(app)
+    const updateRole = await adminClient
       .post('/api/auth/roles/custom')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         id: customRoleId,
@@ -179,19 +150,16 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
     expect(updateRole.status).toBe(200);
     expect(updateRole.body.updatedUsersCount).toBe(1);
 
-    const listUsers = await request(app)
-      .get('/api/auth/users')
-      .set('Authorization', `Bearer ${adminToken}`)
-      .set('x-tenant-id', tenantId);
+    const listUsers = await adminClient.get('/api/auth/users').set('x-tenant-id', tenantId);
     expect(listUsers.status).toBe(200);
-    const peter = listUsers.body.users.find((u: { email: string }) => u.email === 'peter.kamau@savannaview.ac.ke');
+    const peter = listUsers.body.users.find(
+      (u: { email: string }) => u.email === 'peter.kamau@savannaview.ac.ke'
+    );
     expect(peter.roleLabel).toBe('Senior Deputy Principal');
     expect(peter.allowedModules).toContain('admissions');
 
-    // 5. Customize built-in Bursar role & keep settings locked on Admin
-    const customizeBursar = await request(app)
+    const customizeBursar = await adminClient
       .put('/api/auth/roles/builtin/Bursar')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         defaultModules: ['analytics', 'fees', 'communications', 'admissions'],
@@ -199,9 +167,8 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
     expect(customizeBursar.status).toBe(200);
     expect(customizeBursar.body.tenant.roleModuleOverrides.Bursar).toContain('admissions');
 
-    const customizeAdmin = await request(app)
+    const customizeAdmin = await adminClient
       .put('/api/auth/roles/builtin/Admin')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         defaultModules: ['analytics'],
@@ -209,10 +176,8 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
     expect(customizeAdmin.status).toBe(200);
     expect(customizeAdmin.body.tenant.roleModuleOverrides.Admin).toContain('settings');
 
-    // 6. Create & delete an unused custom role
-    const tempRole = await request(app)
+    const tempRole = await adminClient
       .post('/api/auth/roles/custom')
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId)
       .send({
         name: 'Temporary Coordinator',
@@ -221,9 +186,8 @@ describe('Developer Portal Account & Tenant Credential Management', () => {
       });
     expect(tempRole.status).toBe(201);
 
-    const deleteTemp = await request(app)
+    const deleteTemp = await adminClient
       .delete(`/api/auth/roles/custom/${tempRole.body.customRole.id}`)
-      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-tenant-id', tenantId);
     expect(deleteTemp.status).toBe(200);
   });

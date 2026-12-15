@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   Bell,
   CheckCircle2,
@@ -28,7 +27,8 @@ import { TenantDocumentHeader } from './TenantDocumentHeader';
 import {
   createBrandedAoaWorksheet,
   createBrandedWorksheetFromObjects,
-  parseExcelSheetRowsSmart,
+  downloadExcelWorkbook,
+  readSpreadsheetFileSmart,
   resolveTenantDocumentMeta,
 } from '../lib/documentBranding';
 import { PrintableFeeStructureModal } from './fees/PrintableFeeStructureModal';
@@ -959,7 +959,7 @@ export function FeesModule({
     }
   }
 
-  function handleDownloadTemplate() {
+  async function handleDownloadTemplate() {
     const sourceRows: Array<Record<string, string | number>> =
       openInvoices.length > 0
         ? openInvoices.map((inv) => ({
@@ -1007,24 +1007,17 @@ export function FeesModule({
         { wch: 14 },
       ]
     );
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, sheet, 'Fee Payments');
-    XLSX.writeFile(workbook, `${tenant.slug}-fee-payments-template.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...sheet, name: 'Fee Payments' }],
+      `${tenant.slug}-fee-payments-template.xlsx`
+    );
     onNotify('Downloaded branded Excel fee payment template.');
   }
 
   async function handleExcelFileUpload(file: File | undefined) {
     if (!file) return;
     try {
-      const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer, { type: 'array' });
-      const firstSheetName = workbook.SheetNames[0];
-      if (!firstSheetName) {
-        onNotify('The uploaded Excel workbook contains no sheets.', 'error');
-        return;
-      }
-
-      const rawRows = parseExcelSheetRowsSmart(workbook.Sheets[firstSheetName], [
+      const rawRows = await readSpreadsheetFileSmart(file, [
         'invoice',
         'student',
         'code',
@@ -1356,7 +1349,7 @@ export function FeesModule({
     }
   }
 
-  function handleExportStructureExcel(fs: FeeStructure) {
+  async function handleExportStructureExcel(fs: FeeStructure) {
     const lines = getStructureVotelines(fs);
     const independentSummary = summarizeIndependentVotelinesForStructure(
       fs,
@@ -1391,10 +1384,11 @@ export function FeesModule({
       [{ wch: 8 }, { wch: 42 }, { wch: 22 }, { wch: 28 }],
       [`Academic Year: ${tenant.academicYear}`]
     );
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, `${fs.grade}`.slice(0, 31));
     const safeGrade = fs.grade.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    XLSX.writeFile(wb, `${tenant.slug}-${safeGrade}-fee-structure.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...ws, name: `${fs.grade}`.slice(0, 31) }],
+      `${tenant.slug}-${safeGrade}-fee-structure.xlsx`
+    );
     onNotify(`Downloaded branded Excel fee structure for ${fs.grade} (${fs.term}).`);
   }
 
@@ -2585,7 +2579,7 @@ export function FeesModule({
                       Bulk Fee Payment Import (Excel / CSV)
                     </h3>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      Download the pre-filled payment template ({tenant.currency}), update amounts received and M-Pesa / Bank references, then upload `.xlsx`, `.xls`, or `.csv`.
+                      Download the pre-filled payment template ({tenant.currency}), update amounts received and M-Pesa / Bank references, then upload `.xlsx` or `.csv`.
                     </p>
                   </div>
 
@@ -2601,7 +2595,7 @@ export function FeesModule({
                     <input
                       ref={excelInputRef}
                       type="file"
-                      accept=".xlsx,.xls,.csv"
+                      accept=".xlsx,.csv"
                       onChange={(e) => {
                         handleExcelFileUpload(e.target.files?.[0]);
                         e.target.value = '';

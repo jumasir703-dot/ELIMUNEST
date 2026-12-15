@@ -226,32 +226,31 @@ export function getTenantInitials(name: string): string {
 }
 
 export async function processLogoUploadFile(file: File): Promise<string> {
-  const allowedTypes = [
-    'image/png',
-    'image/jpeg',
-    'image/jpg',
-    'image/webp',
-    'image/svg+xml',
-  ];
+  const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg'];
   const isAllowed =
-    allowedTypes.includes(file.type) ||
-    /\.(png|jpe?g|webp|svg)$/i.test(file.name);
+    allowedTypes.includes(file.type) || /\.(png|jpe?g)$/i.test(file.name);
 
   if (!isAllowed) {
-    throw new Error('Upload a PNG, JPG, WEBP, or SVG school logo image.');
+    throw new Error('Upload a PNG or JPEG school logo image. SVG and HTML files are not permitted.');
   }
-  if (file.size > 4 * 1024 * 1024) {
-    throw new Error('Logo image must be smaller than 4 MB.');
+  if (file.size > 2 * 1024 * 1024) {
+    throw new Error('Logo image must be smaller than 2 MB.');
   }
 
-  // Handle SVG directly (preserve vector sharpness, block inline scripts)
-  if (file.type === 'image/svg+xml' || /\.svg$/i.test(file.name)) {
-    const text = await file.text();
-    if (/<script/i.test(text)) {
-      throw new Error('SVG files with scripts are not allowed.');
-    }
-    const encoded = window.btoa(unescape(encodeURIComponent(text)));
-    return `data:image/svg+xml;base64,${encoded}`;
+  const headerBytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const isPng =
+    headerBytes.length >= 8 &&
+    headerBytes[0] === 0x89 &&
+    headerBytes[1] === 0x50 &&
+    headerBytes[2] === 0x4e &&
+    headerBytes[3] === 0x47;
+  const isJpeg =
+    headerBytes.length >= 3 &&
+    headerBytes[0] === 0xff &&
+    headerBytes[1] === 0xd8 &&
+    headerBytes[2] === 0xff;
+  if (!isPng && !isJpeg) {
+    throw new Error('Invalid image file signature. Only genuine PNG or JPEG images are accepted.');
   }
 
   const rawDataUrl = await new Promise<string>((resolve, reject) => {

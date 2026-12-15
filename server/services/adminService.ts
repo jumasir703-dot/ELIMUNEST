@@ -15,6 +15,11 @@ import { DEFAULT_TENANT_BRANDING, normalizeTenantPlan } from '../../src/shared/t
 import type { AdminActor } from '../middleware/adminAuth.ts';
 import { isPrivilegedAdminRole } from '../middleware/adminAuth.ts';
 import { ConflictError, TenantStore } from '../store.ts';
+import {
+  ALLOWED_LOGO_MIME_TYPES,
+  MAX_LOGO_BYTES,
+  validateUploadedFilePayload,
+} from '../lib/fileSecurity.ts';
 
 const HEX_COLOR_RE = /^#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/;
 const ALLOWED_CURRENCIES = new Set<CurrencyCode>(['KES', 'USD']);
@@ -26,10 +31,7 @@ function parseAdminPlan(raw?: string): TenantPlan | undefined {
   }
   return normalizeTenantPlan(raw);
 }
-const ALLOWED_STATUSES = new Set<TenantStatus>(['Active', 'Trial', 'Suspended']);
-const LOGO_DATA_URI_RE =
-  /^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/i;
-const MAX_LOGO_DATA_URL_CHARS = 3 * 1024 * 1024;
+const ALLOWED_STATUSES = new Set<TenantStatus>(['Pending', 'Active', 'Trial', 'Suspended']);
 
 export interface ProvisionTenantPayload {
   name: string;
@@ -133,32 +135,12 @@ function validateLogoDataUrl(value: unknown): string | undefined {
   }
   const trimmed = value.trim();
   if (!trimmed) return '';
-  if (trimmed.length > MAX_LOGO_DATA_URL_CHARS) {
-    throw new ConflictError('Uploaded logo payload exceeds 3 MB limit.', 400);
-  }
-  const match = LOGO_DATA_URI_RE.exec(trimmed);
-  if (!match) {
-    throw new ConflictError(
-      'Logo must be a base64-encoded PNG, JPG, WEBP, or SVG data URI.',
-      400
-    );
-  }
-  const mimeSubtype = match[1].toLowerCase();
-  if (mimeSubtype === 'svg+xml') {
-    const decodedSvg = Buffer.from(match[2], 'base64').toString('utf-8');
-    if (
-      /<script\b/i.test(decodedSvg) ||
-      /\son[a-z]+\s*=/i.test(decodedSvg) ||
-      /javascript:/i.test(decodedSvg) ||
-      /<foreignObject\b/i.test(decodedSvg)
-    ) {
-      throw new ConflictError(
-        'SVG logo contains disallowed executable scripts or event handlers.',
-        400
-      );
-    }
-  }
-  return trimmed;
+  const validated = validateUploadedFilePayload({
+    dataUrl: trimmed,
+    allowedMimeTypes: ALLOWED_LOGO_MIME_TYPES,
+    maxBytes: MAX_LOGO_BYTES,
+  });
+  return `data:${validated.mimeType};base64,${validated.buffer.toString('base64')}`;
 }
 
 function sanitizeStringArray(arr: unknown, maxItems = 80): string[] {

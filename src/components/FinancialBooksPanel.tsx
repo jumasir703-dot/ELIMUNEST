@@ -51,9 +51,9 @@ export function FinancialBooksPanel({ workspace, onNotify }: FinancialBooksPanel
     [tenant, feeStructures, invoices, expenses, asOfDate]
   );
 
-  function handleDownload(book: AccountingExportBook, label: string) {
+  async function handleDownload(book: AccountingExportBook, label: string) {
     try {
-      const fileName = downloadFinancialBooksExcel(report, book);
+      const fileName = await downloadFinancialBooksExcel(report, book);
       onNotify(`Downloaded ${label} (${fileName}).`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Excel export failed', 'error');

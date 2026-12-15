@@ -186,21 +186,9 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const [authSession, setAuthSession] = useState<AuthSessionInfo | null>(() =>
-    saasApi.getPersistedAuthSession()
-  );
-  const [authChecking, setAuthChecking] = useState<boolean>(() =>
-    Boolean(saasApi.getPersistedAuthSession())
-  );
-
-  const [tenantId, setTenantId] = useState<string>(() => {
-    const initial = saasApi.getPersistedAuthSession();
-    if (!initial) return '';
-    if (isGroupDirectorRoleClient(initial.user.role) && !initial.impersonator) return '';
-    return isDeveloperRoleClient(initial.user.role) && !initial.impersonator
-      ? 'tenant-oakridge'
-      : initial.user.tenantId;
-  });
+  const [authSession, setAuthSession] = useState<AuthSessionInfo | null>(null);
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [tenantId, setTenantId] = useState<string>('');
   const [activeModule, setActiveModule] = useState<ModuleId>('analytics');
   const [workspace, setWorkspace] = useState<TenantWorkspaceData | null>(null);
   const [suspendedWorkspaceNotice, setSuspendedWorkspaceNotice] =
@@ -276,11 +264,6 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    const stored = saasApi.getPersistedAuthSession();
-    if (!stored) {
-      setAuthChecking(false);
-      return;
-    }
     saasApi
       .verifyAuthSession()
       .then((verified) => {
@@ -423,7 +406,7 @@ export default function App() {
   const { connected: wsConnected } = useTenantSocket(
     authSession && !requiresPasswordChange && !isGroupDirector ? tenantId : '',
     handleWsEvent,
-    authSession?.token
+    Boolean(authSession && !requiresPasswordChange && !isGroupDirector)
   );
 
   const unreadCount = useMemo(
@@ -523,6 +506,10 @@ export default function App() {
       setOtpError(passwordPolicyErr);
       return;
     }
+    if (otpNewPassword === otpCurrentPassword) {
+      setOtpError('Choose a new password that differs from your current 1-time password.');
+      return;
+    }
     if (otpNewPassword !== otpConfirmPassword) {
       setOtpError('Password confirmation does not match.');
       return;
@@ -582,6 +569,18 @@ export default function App() {
     setOtpNewPassword('');
     setOtpConfirmPassword('');
     setOtpError(null);
+    navigatePath('/');
+  }
+
+  async function handleSignOutAllDevices() {
+    await saasApi.logoutAllDevices();
+    setAuthSession(null);
+    setWorkspace(null);
+    setSuspendedWorkspaceNotice(null);
+    setTenantId('');
+    setActiveModule('analytics');
+    setMobileMenuOpen(false);
+    setNotifDrawerOpen(false);
     navigatePath('/');
   }
 
@@ -736,6 +735,7 @@ export default function App() {
                 type={otpShowPasswords ? 'text' : 'password'}
                 required
                 autoFocus
+                autoComplete="current-password"
                 value={otpCurrentPassword}
                 onChange={(e) => setOtpCurrentPassword(e.target.value)}
                 placeholder="Enter your temporary password"
@@ -756,6 +756,7 @@ export default function App() {
                   type={otpShowPasswords ? 'text' : 'password'}
                   required
                   minLength={PASSWORD_MIN_LENGTH}
+                  autoComplete="new-password"
                   value={otpNewPassword}
                   onChange={(e) => setOtpNewPassword(e.target.value)}
                   placeholder="Create a strong password"
@@ -784,6 +785,7 @@ export default function App() {
                 type={otpShowPasswords ? 'text' : 'password'}
                 required
                 minLength={PASSWORD_MIN_LENGTH}
+                autoComplete="new-password"
                 value={otpConfirmPassword}
                 onChange={(e) => setOtpConfirmPassword(e.target.value)}
                 placeholder="Repeat new password"
@@ -1162,6 +1164,16 @@ export default function App() {
             <p style={{ color: sidebarTheme.mutedColor }} className="truncate font-mono text-[11px]">
               {authSession.user.email}
             </p>
+            {!authSession.impersonator && (
+              <button
+                type="button"
+                onClick={handleSignOutAllDevices}
+                style={{ color: sidebarTheme.mutedColor }}
+                className="mt-1.5 text-[10px] font-medium hover:underline"
+              >
+                Revoke all active sessions
+              </button>
+            )}
           </div>
         </div>
 

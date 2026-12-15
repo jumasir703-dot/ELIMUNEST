@@ -684,7 +684,7 @@ export function getEffectiveUserModules(
   return enabled;
 }
 
-export type TenantStatus = 'Active' | 'Trial' | 'Suspended';
+export type TenantStatus = 'Pending' | 'Active' | 'Trial' | 'Suspended';
 export type TenantPlan = 'Basic' | 'Standard' | 'Premium';
 export type SubscriptionCycle = 'Monthly' | 'Annual';
 
@@ -1061,6 +1061,10 @@ export interface Tenant {
   currency: CurrencyCode;
   plan: TenantPlan;
   status?: TenantStatus;
+  createdVia?: 'self-registration' | 'developer' | 'seed';
+  emailVerifiedAt?: string;
+  approvedAt?: string;
+  approvedBy?: string;
   learnerCap?: number;
   subscriptionCycle?: SubscriptionCycle;
   renewalDate?: string;
@@ -1335,8 +1339,26 @@ export interface ImpersonatorMeta {
   startedAt: string;
 }
 
+export type DeveloperPermission =
+  | 'dev:tenants'
+  | 'dev:subscriptions'
+  | 'dev:impersonate'
+  | 'dev:telemetry';
+
+export interface DeveloperApiTokenSummary {
+  id: string;
+  name: string;
+  prefix: string;
+  scopes: DeveloperPermission[];
+  createdByUserId: string;
+  createdByEmail: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt?: string;
+  lastUsedAt?: string;
+}
+
 export interface AuthSessionInfo {
-  token: string;
   expiresAt: string;
   user: TenantUser;
   tenantName?: string;
@@ -1367,7 +1389,9 @@ export interface SuperAdminTenantSummary {
 }
 
 export type AdminAuditAction =
+  | 'ADMIN_SETUP'
   | 'PROVISION_TENANT'
+  | 'APPROVE_TENANT'
   | 'UPDATE_METADATA'
   | 'CHANGE_STATUS'
   | 'UPDATE_BRANDING'
@@ -1389,7 +1413,9 @@ export type AdminAuditAction =
   | 'INVITE_GROUP_DIRECTOR'
   | 'ASSIGN_GROUP_DIRECTOR'
   | 'UPDATE_GROUP_DIRECTOR_ACCESS'
-  | 'UPDATE_GROUP_BILLING';
+  | 'UPDATE_GROUP_BILLING'
+  | 'CREATE_DEV_API_TOKEN'
+  | 'REVOKE_DEV_API_TOKEN';
 
 export interface AdminAuditEntry {
   id: string;
@@ -2867,7 +2893,9 @@ export interface ExpenseAttachment {
   mimeType: string;
   fileSize: number;
   docType: ExpenseAttachmentType;
-  dataUrl: string;
+  storageKey?: string;
+  signedUrl?: string;
+  dataUrl?: string;
   uploadedAt: string;
   uploadedBy: string;
 }

@@ -3,6 +3,15 @@
   "packages": {
     "node": "22"
   },
+  "steps": {
+    "install": {
+      "commands": ["npm install --include=dev"]
+    },
+    "build": {
+      "inputs": [{ "step": "install" }],
+      "commands": ["npm run build"]
+    }
+  },
   "deploy": {
     "startCommand": "npm start"
   }

@@ -1,5 +1,4 @@
 import { useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   ArrowLeftRight,
   Download,
@@ -12,7 +11,8 @@ import {
 import { MpesaIntegrationPanel } from '../MpesaIntegrationPanel';
 import {
   createBrandedWorksheetFromObjects,
-  parseExcelSheetRowsSmart,
+  downloadExcelWorkbook,
+  readSpreadsheetFileSmart,
 } from '../../lib/documentBranding';
 import { saasApi } from '../../lib/api';
 import { formatCurrency, formatDateShort } from '../../lib/format';
@@ -108,7 +108,7 @@ export function ReconciliationPanel({
     }
   }
 
-  function handleDownloadTemplate() {
+  async function handleDownloadTemplate() {
     const sample = [
       {
         Channel: 'M-Pesa',
@@ -138,9 +138,10 @@ export function ReconciliationPanel({
         colWidths: [14, 24, 14, 18, 30, 12, 16],
       }
     );
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Statement');
-    XLSX.writeFile(wb, `${tenant.slug}-bank-mpesa-statement-template.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...ws, name: 'Statement' }],
+      `${tenant.slug}-bank-mpesa-statement-template.xlsx`
+    );
     onNotify('Downloaded M-Pesa / Bank statement Excel template.');
   }
 
@@ -148,10 +149,7 @@ export function ReconciliationPanel({
     if (!file || !canManage) return;
     setBusy(true);
     try {
-      const buf = await file.arrayBuffer();
-      const wb = XLSX.read(buf, { type: 'array' });
-      const ws = wb.Sheets[wb.SheetNames[0]];
-      const rows = parseExcelSheetRowsSmart(ws, ['Reference', 'Amount', 'Channel', 'StatementRef']);
+      const rows = await readSpreadsheetFileSmart(file, ['Reference', 'Amount', 'Channel', 'StatementRef']);
       const parsed = rows
         .map((r) => {
           const chRaw = String(r.Channel || r.channel || 'Bank');
@@ -185,7 +183,7 @@ export function ReconciliationPanel({
     }
   }
 
-  function handleExportReconExcel() {
+  async function handleExportReconExcel() {
     if (lines.length === 0) {
       onNotify('No reconciliation lines to export.', 'error');
       return;
@@ -211,9 +209,10 @@ export function ReconciliationPanel({
         colWidths: [14, 24, 14, 18, 30, 12, 16, 16, 28, 28],
       }
     );
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Reconciliation');
-    XLSX.writeFile(wb, `${tenant.slug}-reconciliation-${new Date().toISOString().slice(0, 10)}.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...ws, name: 'Reconciliation' }],
+      `${tenant.slug}-reconciliation-${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
     onNotify('Exported M-Pesa & Bank Reconciliation to Excel.');
   }
 

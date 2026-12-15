@@ -48,25 +48,33 @@ fs.writeFileSync(
 );
 fs.writeFileSync(path.join(funcDir, 'package.json'), JSON.stringify({ type: 'module' }));
 
-// Copy partitioned tenant snapshots so Vercel serverless cold-starts hydrate all tenants
-const snapshotSrc = path.join(root, 'seed-snapshots');
-const snapshotDest = path.join(funcDir, 'seed-snapshots');
-if (fs.existsSync(path.join(snapshotSrc, 'manifest.json'))) {
-  fs.cpSync(snapshotSrc, snapshotDest, { recursive: true });
-  const manifest = JSON.parse(fs.readFileSync(path.join(snapshotSrc, 'manifest.json'), 'utf-8'));
-  console.log(`Bundled ${manifest.tenantCount ?? 0} tenant snapshots into Vercel function.`);
-}
+// Bundled demo seed-snapshots are intentionally excluded from production Vercel artifacts.
 
-// 3. Routing: /api/* -> function (preserving subpath via __vercel_path), static assets, then SPA fallback
+const securityHeaders = {
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' wss: https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+};
+
+// 3. Routing: security headers on static + SPA routes, /api/* -> function (preserving subpath via __vercel_path), static assets, then SPA fallback
 fs.writeFileSync(
   path.join(out, 'config.json'),
   JSON.stringify(
     {
       version: 3,
       routes: [
+        {
+          src: '/(.*)',
+          headers: securityHeaders,
+          continue: true,
+        },
         { src: '/api(?:/(.*))?', dest: '/api?__vercel_path=$1' },
         { handle: 'filesystem' },
-        { src: '/(.*)', dest: '/index.html' },
+        { src: '/(.*)', dest: '/index.html', headers: securityHeaders },
       ],
     },
     null,

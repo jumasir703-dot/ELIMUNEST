@@ -6,33 +6,68 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
-import rateLimit from 'express-rate-limit';
+import {
+  createDistributedRateLimiter,
+  isSharedRateLimitStoreConfigured,
+} from './server/lib/rateLimit.ts';
+import { isFieldEncryptionConfigured } from './server/lib/fieldCrypto.ts';
+import {
+  assertNoMassAssignmentKeys,
+  createExpenseBodySchema,
+  createStaffUserBodySchema,
+  enrollStudentBodySchema,
+  loginBodySchema,
+  mpesaC2bCallbackSchema,
+  registerUserBodySchema,
+} from './server/lib/validationSchemas.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   ConflictError,
   getStoragePersistenceMeta,
   TenantStore,
 } from './server/store.ts';
+import { timingSafeEqual } from 'node:crypto';
 import {
+  clearAuthCookies,
+  clearDevRestoreCookie,
   createUserAuthMiddleware,
   createUserSessionToken,
+  CSRF_COOKIE_NAME,
+  DEV_API_TOKEN_PREFIX,
   extractBearerToken,
+  extractCsrfCookieToken,
+  extractRestoreCookieToken,
+  extractSessionCookieToken,
   isDeveloperRole,
   isGroupDirectorRole,
   isSessionSecretConfigured,
+  parseCookieHeader,
   requireAdminAuth,
   requireDeveloperAuth,
   requireGroupDirectorAuth,
   requireModule,
   requireRole,
   resolveLiveSessionFromToken,
+  SESSION_COOKIE_NAME,
+  setCsrfCookie,
+  setDevRestoreCookie,
+  setSessionCookies,
   type AdminAuthenticatedRequest,
   type AuthenticatedRequest,
 } from './server/middleware/adminAuth.ts';
+import { z } from 'zod';
 import { SmsNotConfiguredError } from './server/lib/sms.ts';
+import { EmailNotConfiguredError } from './server/lib/email.ts';
+import { TurnstileNotConfiguredError, verifyTurnstileToken } from './server/lib/turnstile.ts';
 import { PlatformAdminService } from './server/services/adminService.ts';
 import { PlatformDeveloperService } from './server/services/developerService.ts';
-import type { WsServerEvent } from './src/shared/types.ts';
+import {
+  FileSecurityError,
+  readPrivateUpload,
+  verifySignedFileToken,
+} from './server/lib/fileSecurity.ts';
+import { ExcelSecurityError } from './server/lib/excelSecurity.ts';
+import { getModuleAccessLevel, type TenantUser, type WsServerEvent } from './src/shared/types.ts';
 
 function resolveServerPort(): number {
   const portFlagIdx = process.argv.indexOf('--port');
@@ -94,12 +129,13 @@ app.use(
           useDefaults: false,
           directives: {
             defaultSrc: ["'self'"],
-            scriptSrc: ["'self'"],
+            scriptSrc: ["'self'", 'https://challenges.cloudflare.com'],
             // Tailwind/Motion inject inline styles at runtime.
             styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
             fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
-            imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-            connectSrc: ["'self'", 'ws:', 'wss:'],
+            imgSrc: ["'self'", 'data:', 'blob:'],
+            connectSrc: ["'self'", 'ws:', 'wss:', 'https://challenges.cloudflare.com'],
+            frameSrc: ['https://challenges.cloudflare.com'],
             objectSrc: ["'none'"],
             baseUri: ["'self'"],
             formAction: ["'self'"],
@@ -108,8 +144,24 @@ app.use(
         }
       : false,
     crossOriginEmbedderPolicy: false,
+    frameguard: IS_PROD ? { action: 'deny' } : false,
+    crossOriginOpenerPolicy: IS_PROD ? { policy: 'same-origin' } : false,
+    crossOriginResourcePolicy: IS_PROD ? { policy: 'same-origin' } : false,
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+    hsts: IS_PROD ? { maxAge: 31536000, includeSubDomains: true, preload: true } : false,
   })
 );
+
+app.use((req, res, next) => {
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (
+    /^\/api\/(auth|workspace|dev|finance|files)\b/.test(req.path)
+  ) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
+  next();
+});
 
 function normalizeOriginEntry(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -123,9 +175,48 @@ const configuredOrigins = [
   process.env.VERCEL_URL || '',
   process.env.VERCEL_BRANCH_URL || '',
   process.env.VERCEL_PROJECT_PRODUCTION_URL || '',
+  process.env.RAILWAY_PUBLIC_DOMAIN || '',
+  process.env.RAILWAY_STATIC_URL || '',
 ]
   .map(normalizeOriginEntry)
   .filter(Boolean);
+
+function isOriginAllowedForRequest(
+  originOrReferer: string,
+  req: { headers: Record<string, string | string[] | undefined>; protocol?: string }
+): boolean {
+  let candidateOrigin = '';
+  try {
+    candidateOrigin = new URL(originOrReferer).origin.replace(/\/+$/, '');
+  } catch {
+    return false;
+  }
+  const trustForwardedHost = Boolean(
+    process.env.VERCEL ||
+      process.env.RAILWAY_ENVIRONMENT ||
+      process.env.TRUST_FORWARDED_HOST === '1'
+  );
+  const forwardedHost = trustForwardedHost
+    ? Array.isArray(req.headers['x-forwarded-host'])
+      ? req.headers['x-forwarded-host'][0]
+      : req.headers['x-forwarded-host']
+    : undefined;
+  const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+  const reqHost = (forwardedHost || hostHeader || '').split(',')[0].trim();
+  const forwardedProto = Array.isArray(req.headers['x-forwarded-proto'])
+    ? req.headers['x-forwarded-proto'][0]
+    : req.headers['x-forwarded-proto'];
+  const reqProto = (forwardedProto || req.protocol || 'https').split(',')[0].trim();
+  const sameOriginCandidates = reqHost
+    ? [`${reqProto}://${reqHost}`, `https://${reqHost}`, `http://${reqHost}`]
+    : [];
+
+  return (
+    configuredOrigins.includes(candidateOrigin) ||
+    sameOriginCandidates.includes(candidateOrigin) ||
+    (!IS_PROD && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(candidateOrigin))
+  );
+}
 
 app.use(
   cors((req, callback) => {
@@ -134,27 +225,13 @@ app.use(
       callback(null, { origin: true, credentials: true });
       return;
     }
-    const normalized = origin.replace(/\/+$/, '');
-    const reqHost = (req.header('x-forwarded-host') || req.header('host') || '')
-      .split(',')[0]
-      .trim();
-    const reqProto = (req.header('x-forwarded-proto') || req.protocol || 'https')
-      .split(',')[0]
-      .trim();
-    const sameOriginCandidates = reqHost
-      ? [`${reqProto}://${reqHost}`, `https://${reqHost}`, `http://${reqHost}`]
-      : [];
 
-    if (
-      configuredOrigins.includes(normalized) ||
-      sameOriginCandidates.includes(normalized) ||
-      (!IS_PROD && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(normalized))
-    ) {
+    if (isOriginAllowedForRequest(origin, req)) {
       callback(null, {
         origin: true,
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'x-tenant-id'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'x-tenant-id', 'x-csrf-token'],
       });
       return;
     }
@@ -213,7 +290,8 @@ function authenticateWsSocket(token: string, ws: TenantWebSocket): boolean {
   const resolved = resolveLiveSessionFromToken(
     clean,
     (userId) => store.getUserById(userId),
-    (tid) => store.getTenantStatusInfo(tid)
+    (tid) => store.getTenantStatusInfo(tid),
+    (sid) => store.getSessionStatus(sid)
   );
   if (!resolved.ok) return false;
   if (resolved.liveUser.mustChangePassword && !resolved.claims.impersonatedBy) {
@@ -234,55 +312,45 @@ function authenticateWsSocket(token: string, ws: TenantWebSocket): boolean {
 wss.on('connection', async (ws: TenantWebSocket, req) => {
   ws.isAlive = true;
   ws.authenticated = false;
+  if (IS_PROD && (!isSessionSecretConfigured() || !isFieldEncryptionConfigured())) {
+    ws.close(4503, 'Production security configuration incomplete');
+    return;
+  }
   await store.ensureHydrated();
 
-  // Tokens are never accepted in the URL (they leak into logs and browser history).
-  // The client must send { type: 'auth', token } as its first frame within 5 seconds.
-  const authTimer: ReturnType<typeof setTimeout> = setTimeout(() => {
-    if (!ws.authenticated && ws.readyState === WebSocket.OPEN) {
-      ws.close(4401, 'Authentication timeout');
-    }
-  }, 5000);
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  if (originHeader && !isOriginAllowedForRequest(originHeader, req)) {
+    ws.close(4403, 'Forbidden origin');
+    return;
+  }
+
+  // Authenticate strictly from the HttpOnly session cookie sent on handshake.
+  // Never accept tokens in the URL query string or JS frames.
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
+  if (!cookieToken || !authenticateWsSocket(cookieToken, ws)) {
+    ws.close(4401, 'Unauthorized');
+    return;
+  }
+
+  ws.send(
+    JSON.stringify({
+      type: 'connected',
+      tenantId: ws.tenantId,
+      payload: { timestamp: new Date().toISOString() },
+    })
+  );
 
   ws.on('pong', () => {
     ws.isAlive = true;
-  });
-
-  ws.on('close', () => {
-    clearTimeout(authTimer);
   });
 
   ws.on('message', (raw) => {
     try {
       const msg = JSON.parse(raw.toString()) as {
         type?: string;
-        token?: string;
         tenantId?: string;
       };
-
-      if (!ws.authenticated) {
-        if (msg.type === 'auth' && typeof msg.token === 'string') {
-          clearTimeout(authTimer);
-          if (!authenticateWsSocket(msg.token, ws)) {
-            ws.close(4401, 'Unauthorized');
-            return;
-          }
-          if (ws.isDeveloper && typeof msg.tenantId === 'string' && msg.tenantId.trim()) {
-            ws.tenantId = msg.tenantId.trim();
-          }
-          ws.send(
-            JSON.stringify({
-              type: 'connected',
-              tenantId: ws.tenantId,
-              payload: { timestamp: new Date().toISOString() },
-            })
-          );
-        } else {
-          ws.close(4401, 'Authentication required');
-        }
-        return;
-      }
-
       if (msg.type === 'subscribe' && typeof msg.tenantId === 'string') {
         if (ws.isDeveloper && msg.tenantId.trim()) {
           ws.tenantId = msg.tenantId.trim();
@@ -379,10 +447,165 @@ function assertTenantParamAccess(req: AuthenticatedRequest, targetTenantId: stri
 
 const requireAuth = createUserAuthMiddleware(
   (userId) => store.getUserById(userId),
-  (tenantId) => store.getTenantStatusInfo(tenantId)
+  (tenantId) => store.getTenantStatusInfo(tenantId),
+  (sid) => store.getSessionStatus(sid),
+  (rawToken) => store.resolveDeveloperApiToken(rawToken)
 );
 
-// Ensure remote KV store (when configured) is hydrated before serving API requests
+const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const PUBLIC_CSRF_EXEMPT_PATHS = new Set([
+  '/auth/login',
+  '/auth/register',
+  '/auth/register-tenant',
+  '/auth/register-tenant/verify',
+  '/auth/setup-admin',
+  '/auth/forgot-password/request',
+  '/auth/forgot-password/verify',
+]);
+
+function requireCsrfProtection(req: Request, res: Response, next: NextFunction): void {
+  if (SAFE_HTTP_METHODS.has(req.method.toUpperCase())) {
+    next();
+    return;
+  }
+
+  // Server-to-server M-Pesa Daraja Paybill callback (authenticated by per-tenant secret & IP check)
+  if (/^\/mpesa\/c2b-callback\//.test(req.path)) {
+    next();
+    return;
+  }
+
+  // Verify Origin / Referer on state-changing browser requests when present
+  const origin = req.header('origin');
+  const referer = req.header('referer');
+  if (origin && !isOriginAllowedForRequest(origin, req)) {
+    res.status(403).json({ error: 'CSRF validation failed (untrusted origin).', code: 'CSRF_INVALID' });
+    return;
+  }
+  if (!origin && referer && !isOriginAllowedForRequest(referer, req)) {
+    res.status(403).json({ error: 'CSRF validation failed (untrusted referer).', code: 'CSRF_INVALID' });
+    return;
+  }
+
+  // Public pre-session auth endpoints do not carry a session cookie yet
+  if (PUBLIC_CSRF_EXEMPT_PATHS.has(req.path)) {
+    next();
+    return;
+  }
+
+  // Programmatic server-to-server Bearer API tokens (without session cookie) are not vulnerable to ambient CSRF
+  const bearer = extractBearerToken(req);
+  const hasSessionCookie = Boolean(extractSessionCookieToken(req));
+  if (bearer && bearer.startsWith(DEV_API_TOKEN_PREFIX) && !hasSessionCookie) {
+    next();
+    return;
+  }
+
+  const csrfCookie = extractCsrfCookieToken(req);
+  const csrfHeader = req.header('x-csrf-token')?.trim() || '';
+  if (!csrfCookie || !csrfHeader) {
+    res.status(403).json({
+      error: `CSRF token missing. Ensure "${CSRF_COOKIE_NAME}" cookie and "x-csrf-token" header are sent.`,
+      code: 'CSRF_INVALID',
+    });
+    return;
+  }
+
+  const cookieBuf = Buffer.from(csrfCookie, 'utf8');
+  const headerBuf = Buffer.from(csrfHeader, 'utf8');
+  if (cookieBuf.length !== headerBuf.length || !timingSafeEqual(cookieBuf, headerBuf)) {
+    res.status(403).json({
+      error: 'CSRF validation failed (token mismatch).',
+      code: 'CSRF_INVALID',
+    });
+    return;
+  }
+
+  next();
+}
+
+function issueBrowserSession(
+  req: Request,
+  res: Response,
+  user: TenantUser,
+  meta?: { tenantName?: string; emailDomain?: string; impersonator?: import('./src/shared/types.ts').ImpersonatorMeta }
+) {
+  const issued = createUserSessionToken(user, meta);
+  store.registerSessionRecord({
+    sid: issued.sid,
+    userId: user.id,
+    tenantId: user.tenantId,
+    createdAt: new Date().toISOString(),
+    expiresAt: issued.expiresAt,
+    ...(meta?.impersonator ? { impersonatedBy: meta.impersonator } : {}),
+  });
+  setSessionCookies(req, res, issued.token, issued.expiresAt);
+  return issued;
+}
+
+export function getMissingProductionSecuritySecrets(
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const missing: string[] = [];
+  if (!isSessionSecretConfigured(env)) missing.push('AUTH_SESSION_SECRET');
+  if (!isFieldEncryptionConfigured(env)) missing.push('FIELD_ENCRYPTION_KEY');
+  return missing;
+}
+
+export function createProductionSecurityMiddleware(options?: { enforceInTest?: boolean }) {
+  return (_req: Request, res: Response, next: NextFunction): void => {
+    const checkProd = options?.enforceInTest
+      ? process.env.NODE_ENV === 'production'
+      : IS_PROD && !IS_TEST;
+    if (checkProd) {
+      const missing = getMissingProductionSecuritySecrets();
+      if (missing.length > 0) {
+        res.status(503).json({
+          error: `Service unavailable: missing or invalid production security environment variable(s): ${missing.join(', ')}.`,
+          code: 'SERVER_MISCONFIGURED',
+          missing,
+        });
+        return;
+      }
+    }
+    next();
+  };
+}
+
+// Public Health Probe — always responds 200 so container rollouts and load balancers stay healthy
+// even before production security secrets are attached; readiness fields report exact config state.
+app.get('/api/health', async (_req, res) => {
+  const sessionSecretConfigured = isSessionSecretConfigured();
+  const encryptionKeyConfigured = isFieldEncryptionConfigured();
+  const missingSecurityConfig = getMissingProductionSecuritySecrets();
+  const ready = !IS_PROD || missingSecurityConfig.length === 0;
+  if (ready) {
+    try {
+      await store.ensureHydrated();
+    } catch {
+      // Health check must not fail container liveness if remote hydration is temporarily unreachable
+    }
+  }
+  const persistenceMeta = getStoragePersistenceMeta();
+  res.json({
+    status: ready ? 'ok' : 'degraded',
+    ready,
+    tenants: store.listTenants().length,
+    sessionSecretConfigured,
+    encryptionKeyConfigured,
+    missingSecurityConfig,
+    sharedRateLimitConfigured: isSharedRateLimitStoreConfigured(),
+    // On Vercel the JSON database lives in per-instance /tmp unless DATA_DIR or KV REST is configured.
+    persistentStorage: persistenceMeta.persistentStorage,
+    kvConfigured: persistenceMeta.kvConfigured,
+    storageMode: persistenceMeta.storageMode,
+  });
+});
+
+// Fail closed on all auth, tenant, and webhook API routes in production when secrets are unset
+app.use('/api', createProductionSecurityMiddleware());
+
+// Ensure remote KV store (when configured) is hydrated and validate CSRF before serving API routes
 app.use('/api', async (_req, _res, next) => {
   try {
     await store.ensureHydrated();
@@ -391,75 +614,147 @@ app.use('/api', async (_req, _res, next) => {
     next(err);
   }
 });
+app.use('/api', requireCsrfProtection);
 
-// Rate Limiters
-const loginLimiter = rateLimit({
+// Distributed Rate Limiters (backed by Upstash / Vercel KV REST when configured, memory fallback otherwise)
+const loginLimiter = createDistributedRateLimiter({
+  name: 'login',
   windowMs: 15 * 60 * 1000,
-  max: 30,
-  // Tests log in many times from one IP; production limits are unchanged.
-  skip: () => IS_TEST,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many login requests from this IP. Try again in 15 minutes.' },
+  max: 20,
+  message: 'Too many login requests from this IP. Try again in 15 minutes.',
 });
 
-const registerLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 15,
-  // The suite registers many accounts from one IP; production limits are unchanged.
-  skip: () => IS_TEST,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many registration attempts from this IP. Try again later.' },
-});
-
-const passwordResetLimiter = rateLimit({
+const registerLimiter = createDistributedRateLimiter({
+  name: 'register',
   windowMs: 15 * 60 * 1000,
   max: 15,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many password reset requests from this IP. Try again later.' },
+  message: 'Too many registration attempts from this IP. Try again later.',
 });
 
-const directoryLimiter = rateLimit({
+const registerTenantLimiter = createDistributedRateLimiter({
+  name: 'register-tenant',
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  enforceInTest: true,
+  message: 'Too many school registration attempts from this IP. Try again later.',
+});
+
+const registerTenantBodySchema = z.object({
+  schoolName: z.string().trim().min(2, 'School name must be at least 2 characters.').max(120),
+  emailDomain: z.string().trim().min(2).max(120).optional(),
+  location: z.string().trim().max(120).optional(),
+  curriculum: z.string().trim().max(120).optional(),
+  academicYear: z.string().trim().max(40).optional(),
+  currentTerm: z.string().trim().max(40).optional(),
+  currency: z.enum(['KES', 'USD']).optional(),
+  fullName: z.string().trim().min(2, 'Administrator full name must be at least 2 characters.').max(120),
+  email: z.string().trim().email('Provide a valid administrator school email address.').max(160),
+  phone: z.string().trim().max(32).optional(),
+  captchaToken: z.string().trim().min(1, 'Cloudflare Turnstile CAPTCHA verification is required.').max(2048),
+});
+
+const verifyTenantEmailBodySchema = z.object({
+  token: z.string().trim().min(16, 'Invalid verification token.').max(256),
+  password: z.string().min(10, 'Password must be at least 10 characters.').max(200),
+});
+
+const passwordResetLimiter = createDistributedRateLimiter({
+  name: 'password-reset',
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  enforceInTest: true,
+  message: 'Too many password reset requests from this IP. Try again later.',
+});
+
+const directoryLimiter = createDistributedRateLimiter({
+  name: 'directory',
   windowMs: 15 * 60 * 1000,
   max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many requests. Try again later.' },
+  message: 'Too many requests. Try again later.',
 });
 
-const webhookLimiter = rateLimit({
+const webhookLimiter = createDistributedRateLimiter({
+  name: 'mpesa-webhook',
   windowMs: 60 * 1000,
   max: 120,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Webhook rate limit exceeded.' },
+  message: 'Webhook rate limit exceeded.',
 });
 
-// Public Health & Auth Directory / Onboarding Routes
-app.get('/api/health', (_req, res) => {
-  const persistenceMeta = getStoragePersistenceMeta();
+const expensiveOpLimiter = createDistributedRateLimiter({
+  name: 'expensive-ops',
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: 'Too many heavy import, solver, or export requests. Please wait before retrying.',
+});
+
+const setupAdminLimiter = createDistributedRateLimiter({
+  name: 'setup-admin',
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  enforceInTest: true,
+  message: 'Too many administrator setup attempts from this IP. Try again later.',
+});
+
+const setupAdminBodySchema = z.object({
+  setupToken: z.string().trim().min(24, 'Setup token must be at least 24 characters.').max(256),
+  fullName: z.string().trim().min(2, 'Administrator full name must be at least 2 characters.').max(120),
+  email: z.string().trim().email('Provide a valid administrator email address.').max(160),
+  password: z.string().min(10, 'Password must be at least 10 characters.').max(200),
+});
+
+app.get('/api/auth/setup-status', directoryLimiter, (_req, res) => {
+  const configuredToken = (process.env.FIRST_RUN_SETUP_TOKEN || '').trim();
   res.json({
-    status: 'ok',
-    tenants: store.listTenants().length,
-    sessionSecretConfigured: isSessionSecretConfigured(),
-    // On Vercel the JSON database lives in per-instance /tmp unless DATA_DIR or KV REST is configured.
-    persistentStorage: persistenceMeta.persistentStorage,
-    kvConfigured: persistenceMeta.kvConfigured,
-    storageMode: persistenceMeta.storageMode,
+    setupRequired: store.isFirstRunSetupRequired(),
+    setupTokenConfigured: configuredToken.length >= 24,
   });
 });
 
+app.post('/api/auth/setup-admin', setupAdminLimiter, async (req, res, next) => {
+  try {
+    const parsed = setupAdminBodySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      res.status(400).json({
+        error: firstIssue?.message || 'Invalid initial administrator setup request.',
+      });
+      return;
+    }
+    const result = await store.setupFirstProductionAdmin(parsed.data);
+    await store.flushRemotePersist();
+    res.status(201).json({
+      ok: true,
+      user: result.user,
+      message: 'Initial platform administrator created. Sign in with your new credentials.',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.get('/api/auth/schools', directoryLimiter, (_req, res) => {
-  // Suspended workspaces are not advertised publicly.
-  res.json({ schools: store.getPublicSchoolDirectory().filter((t) => t.status !== 'Suspended') });
+  // Pending and suspended workspaces are not advertised publicly.
+  res.json({
+    schools: store
+      .getPublicSchoolDirectory()
+      .filter((t) => t.status !== 'Suspended' && t.status !== 'Pending'),
+  });
 });
 
 app.post('/api/auth/login', loginLimiter, async (req, res, next) => {
   try {
-    const { user, tenant, emailDomain } = await store.authenticateUser(req.body || {});
-    const session = createUserSessionToken(user, {
+    const massCheck = assertNoMassAssignmentKeys(req.body);
+    if (!massCheck.ok) {
+      res.status(400).json({ error: `Field "${massCheck.field}" is not allowed in login payload.` });
+      return;
+    }
+    const parsed = loginBodySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid login payload.' });
+      return;
+    }
+    const { user, tenant, emailDomain } = await store.authenticateUser(parsed.data);
+    const issued = issueBrowserSession(req, res, user, {
       tenantName: tenant
         ? tenant.name
         : isGroupDirectorRole(user.role)
@@ -467,7 +762,8 @@ app.post('/api/auth/login', loginLimiter, async (req, res, next) => {
         : 'elimuNest Platform Control',
       emailDomain,
     });
-    res.json(session);
+    await store.flushRemotePersist();
+    res.json(issued.session);
   } catch (err) {
     next(err);
   }
@@ -475,27 +771,94 @@ app.post('/api/auth/login', loginLimiter, async (req, res, next) => {
 
 app.post('/api/auth/register', registerLimiter, async (req, res, next) => {
   try {
-    const { user, tenant } = await store.registerUserAccount(req.body || {});
-    await store.flushRemotePersist();
-    const session = createUserSessionToken(user, {
+    const massCheck = assertNoMassAssignmentKeys(req.body, [], { allowKeys: ['tenantId'] });
+    if (!massCheck.ok) {
+      res.status(400).json({ error: `Field "${massCheck.field}" cannot be set during registration.` });
+      return;
+    }
+    const parsed = registerUserBodySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration payload.' });
+      return;
+    }
+    const { user, tenant } = await store.registerUserAccount(parsed.data as any);
+    const issued = issueBrowserSession(req, res, user, {
       tenantName: tenant.name,
       emailDomain: tenant.emailDomain,
     });
-    res.status(201).json(session);
+    await store.flushRemotePersist();
+    res.status(201).json(issued.session);
   } catch (err) {
     next(err);
   }
 });
 
-app.post('/api/auth/register-tenant', registerLimiter, async (req, res, next) => {
+app.post('/api/auth/register-tenant', registerTenantLimiter, async (req, res, next) => {
   try {
-    const { user, tenant } = await store.registerTenantWithAdmin(req.body || {});
-    await store.flushRemotePersist();
-    const session = createUserSessionToken(user, {
-      tenantName: tenant.name,
-      emailDomain: tenant.emailDomain,
+    const rawBody = (req.body || {}) as Record<string, unknown>;
+    const normalizedCaptcha =
+      typeof rawBody.captchaToken === 'string'
+        ? rawBody.captchaToken
+        : typeof rawBody.turnstileToken === 'string'
+        ? rawBody.turnstileToken
+        : '';
+    const parsed = registerTenantBodySchema.safeParse({
+      ...rawBody,
+      captchaToken: normalizedCaptcha,
     });
-    res.status(201).json(session);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      res.status(400).json({
+        error: firstIssue?.message || 'Invalid school registration input.',
+      });
+      return;
+    }
+
+    const captchaResult = await verifyTurnstileToken(parsed.data.captchaToken, req.ip);
+    if (!captchaResult.success) {
+      res.status(403).json({
+        error: 'CAPTCHA verification failed. Please complete the Cloudflare Turnstile check and try again.',
+      });
+      return;
+    }
+
+    const requestOrigin =
+      process.env.APP_URL?.trim() ||
+      (req.get('host') ? `${req.protocol}://${req.get('host')}` : 'http://localhost:3000');
+
+    const registration = await store.registerTenantWithAdmin({
+      schoolName: parsed.data.schoolName,
+      emailDomain: parsed.data.emailDomain,
+      location: parsed.data.location,
+      curriculum: parsed.data.curriculum,
+      academicYear: parsed.data.academicYear,
+      currentTerm: parsed.data.currentTerm,
+      currency: parsed.data.currency,
+      fullName: parsed.data.fullName,
+      email: parsed.data.email,
+      phone: parsed.data.phone,
+      appOrigin: requestOrigin,
+    });
+    await store.flushRemotePersist();
+    res.status(201).json(registration);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/auth/register-tenant/verify', registerTenantLimiter, async (req, res, next) => {
+  try {
+    const parsed = verifyTenantEmailBodySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      res.status(400).json({
+        error: firstIssue?.message || 'Invalid verification token or password.',
+      });
+      return;
+    }
+    const result = await store.verifyTenantRegistrationEmail(parsed.data);
+    await store.flushRemotePersist();
+    res.json(result);
   } catch (err) {
     next(err);
   }
@@ -520,66 +883,88 @@ app.post('/api/auth/forgot-password/verify', passwordResetLimiter, async (req, r
   }
 });
 
-app.post('/api/auth/logout', (req, res) => {
-  // Best effort: a valid token is revoked server-side (bumps tokenVersion, which also signs the
-  // account out on other devices). Support/impersonation tokens never revoke the target's sessions.
-  const token = extractBearerToken(req);
+app.post('/api/auth/logout', async (req, res) => {
+  const token = extractSessionCookieToken(req);
   if (token) {
     const resolved = resolveLiveSessionFromToken(
       token,
       (userId) => store.getUserById(userId),
-      (tid) => store.getTenantStatusInfo(tid)
+      (tid) => store.getTenantStatusInfo(tid),
+      (sid) => store.getSessionStatus(sid)
     );
-    if (resolved.ok && !resolved.claims.impersonatedBy) {
-      store.revokeUserSessions(resolved.liveUser.id);
+    if (resolved.ok) {
+      store.revokeSessionById(resolved.claims.sid);
+      await store.flushRemotePersist();
     }
   }
+  clearAuthCookies(req, res);
   res.json({ ok: true });
 });
 
-// Authenticated Per-Tenant Safaricom Daraja C2B Paybill Webhook (secret path param)
-const mpesaAllowedIps = (process.env.MPESA_ALLOWED_IPS || '')
-  .split(',')
-  .map((ip) => ip.trim())
-  .filter(Boolean);
+// Authenticated Per-Tenant Safaricom Daraja C2B Paybill Webhook (secret path param + IP allowlist + schema validation)
+function getConfiguredMpesaAllowedIps(): string[] {
+  return (process.env.MPESA_ALLOWED_IPS || '')
+    .split(',')
+    .map((ip) => ip.trim().replace(/^::ffff:/, ''))
+    .filter(Boolean);
+}
 
 app.post('/api/mpesa/c2b-callback/:tenantSecret', webhookLimiter, (req, res, next) => {
   try {
-    // Optional defence in depth: set MPESA_ALLOWED_IPS (comma-separated Safaricom Daraja source IPs).
-    if (mpesaAllowedIps.length > 0) {
-      const callerIp = (req.ip || '').replace(/^::ffff:/, '');
-      if (!mpesaAllowedIps.includes(callerIp)) {
-        res.status(403).json({ error: 'Webhook source not allowed.' });
+    const allowedIps = getConfiguredMpesaAllowedIps();
+    if (process.env.NODE_ENV === 'production' && allowedIps.length === 0) {
+      res.status(503).json({
+        error: 'M-Pesa webhook is disabled: MPESA_ALLOWED_IPS must be configured in production.',
+        code: 'MPESA_IPS_NOT_CONFIGURED',
+      });
+      return;
+    }
+    if (allowedIps.length > 0) {
+      const callerIp = (req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '').trim();
+      if (!callerIp || !allowedIps.includes(callerIp)) {
+        res.status(403).json({ error: 'Webhook source IP is not allowlisted.' });
         return;
       }
     }
+
     const matchedTenant = store.verifyMpesaWebhookSecret(String(req.params.tenantSecret || ''));
     if (!matchedTenant) {
       res.status(401).json({ error: 'Unauthorized M-Pesa webhook secret.' });
       return;
     }
 
-    const body = (req.body || {}) as Record<string, unknown>;
-    const paybillNumber = String(
-      body.BusinessShortCode ?? body.ShortCode ?? body.paybillNumber ?? ''
-    );
-    const accountReference = String(
-      body.BillRefNumber ?? body.accountReference ?? body.AccountReference ?? ''
-    );
-    const amount = Number(body.TransAmount ?? body.amount ?? 0);
-    const msisdn = String(body.MSISDN ?? body.msisdn ?? body.PhoneNumber ?? '');
-    const mpesaReceipt = body.TransID
-      ? String(body.TransID)
-      : body.mpesaReceipt
-      ? String(body.mpesaReceipt)
-      : '';
+    const rawBody = (req.body || {}) as Record<string, unknown>;
+    const normalizedInput = {
+      ...rawBody,
+      TransID: rawBody.TransID ?? rawBody.mpesaReceipt,
+      TransAmount: rawBody.TransAmount ?? rawBody.amount,
+      BusinessShortCode: rawBody.BusinessShortCode ?? rawBody.ShortCode ?? rawBody.paybillNumber,
+      BillRefNumber: rawBody.BillRefNumber ?? rawBody.accountReference ?? rawBody.AccountReference,
+      MSISDN: rawBody.MSISDN ?? rawBody.msisdn ?? rawBody.PhoneNumber,
+    };
+
+    const parsed = mpesaC2bCallbackSchema.safeParse(normalizedInput);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid M-Pesa C2B callback payload.',
+      });
+      return;
+    }
+
+    const paybillNumber = (
+      parsed.data.BusinessShortCode ||
+      parsed.data.ShortCode ||
+      parsed.data.paybillNumber ||
+      ''
+    ).trim();
+    const mpesaReceipt = (parsed.data.TransID || parsed.data.mpesaReceipt || '').trim();
 
     store.processMpesaPaybillPayment({
       tenantId: matchedTenant.id,
       paybillNumber: paybillNumber || undefined,
-      accountReference,
-      amount,
-      msisdn,
+      accountReference: parsed.data.BillRefNumber,
+      amount: parsed.data.TransAmount,
+      msisdn: parsed.data.MSISDN || '',
       mpesaReceipt,
       channel: 'Daraja C2B Webhook',
       recordedBy: `M-Pesa Paybill ${matchedTenant.mpesaConfig?.paybillNumber || paybillNumber}`,
@@ -603,7 +988,13 @@ app.get('/api/auth/session', (req: AuthenticatedRequest, res) => {
     user.tenantId !== 'platform' && user.tenantId !== 'group'
       ? store.listTenants().find((t) => t.id === user.tenantId)
       : undefined;
+  const sessionStatus = req.sessionId ? store.getSessionStatus(req.sessionId) : null;
+  if (req.authMethod === 'cookie' && !extractCsrfCookieToken(req)) {
+    setCsrfCookie(req, res, sessionStatus?.expiresAt ? new Date(sessionStatus.expiresAt) : undefined);
+  }
   res.json({
+    expiresAt:
+      sessionStatus?.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
     user,
     tenantName: tenant
       ? tenant.name
@@ -615,7 +1006,62 @@ app.get('/api/auth/session', (req: AuthenticatedRequest, res) => {
   });
 });
 
-app.post('/api/auth/change-password', async (req: AuthenticatedRequest, res, next) => {
+app.get('/api/files/signed/:token', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const token = String(req.params.token || '');
+    const payload = verifySignedFileToken(token);
+    if (!payload) {
+      throw new ConflictError('Signed file link is invalid or expired.', 403);
+    }
+
+    const actor = req.authUser!;
+    const isPlatformDev = isDeveloperRole(actor.role) && !req.impersonation;
+    if (!isPlatformDev) {
+      if (isGroupDirectorRole(actor.role)) {
+        if (!store.canGroupDirectorReadTenant(actor.id, payload.tenantId)) {
+          throw new ConflictError('Cross-group private file access denied.', 403);
+        }
+      } else {
+        if (actor.tenantId !== payload.tenantId) {
+          throw new ConflictError('Cross-tenant private file access denied.', 403);
+        }
+        if (
+          actor.role === 'Student' ||
+          actor.role === 'Parent' ||
+          getModuleAccessLevel(actor, 'fees') === 'none'
+        ) {
+          throw new ConflictError('Insufficient role permission to download this voucher file.', 403);
+        }
+      }
+    }
+
+    const buffer = await readPrivateUpload(payload.storageKey);
+    res.setHeader('Content-Type', payload.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${payload.fileName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.send(buffer);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/auth/logout-all', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (req.impersonation) {
+      throw new ConflictError('Exit impersonation before revoking platform user sessions.', 403);
+    }
+    store.revokeUserSessions(req.authUser!.id);
+    await store.flushRemotePersist();
+    clearAuthCookies(req, res);
+    res.json({ ok: true, revokedAll: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/auth/change-password', expensiveOpLimiter, async (req: AuthenticatedRequest, res, next) => {
   try {
     if (req.impersonation) {
       throw new ConflictError(
@@ -632,8 +1078,7 @@ app.post('/api/auth/change-password', async (req: AuthenticatedRequest, res, nex
       currentPassword || '',
       newPassword || ''
     );
-    await store.flushRemotePersist();
-    const session = createUserSessionToken(user, {
+    const issued = issueBrowserSession(req, res, user, {
       tenantName: tenant
         ? tenant.name
         : isGroupDirectorRole(user.role)
@@ -641,7 +1086,8 @@ app.post('/api/auth/change-password', async (req: AuthenticatedRequest, res, nex
         : 'elimuNest Platform Control',
       emailDomain,
     });
-    res.json(session);
+    await store.flushRemotePersist();
+    res.json(issued.session);
   } catch (err) {
     next(err);
   }
@@ -675,8 +1121,18 @@ app.post('/api/auth/users', async (req: AuthenticatedRequest, res, next) => {
     ) {
       throw new ConflictError('Forbidden: Only School Admins can provision staff accounts.', 403);
     }
+    const massCheck = assertNoMassAssignmentKeys(req.body);
+    if (!massCheck.ok) {
+      res.status(400).json({ error: `Field "${massCheck.field}" cannot be mass-assigned.` });
+      return;
+    }
+    const parsed = createStaffUserBodySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid staff user payload.' });
+      return;
+    }
     const targetTenantId = getTenantId(req);
-    const result = await store.createTenantStaffUser(authUser, targetTenantId, req.body || {});
+    const result = await store.createTenantStaffUser(authUser, targetTenantId, parsed.data as any);
     await store.flushRemotePersist();
     res.status(201).json(result);
   } catch (err) {
@@ -807,6 +1263,53 @@ app.get(
     try {
       const telemetry = developerService.getGlobalTelemetry(req.authUser!, wss.clients.size);
       res.json({ tenants: telemetry.tenantRows });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.get(
+  '/api/dev/tenants/self-registered',
+  requireDeveloperAuth('dev:tenants'),
+  (req: AuthenticatedRequest, res, next) => {
+    try {
+      const tenants = developerService.listSelfRegisteredTenants(req.authUser!);
+      res.json({ tenants });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/dev/tenants/:id/approve',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = developerService.approvePendingTenant(
+        req.authUser!,
+        String(req.params.id),
+        req.body || {}
+      );
+      await store.flushRemotePersist();
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post(
+  '/api/dev/tenants/bulk-suspend',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const ids = Array.isArray(req.body?.tenantIds) ? req.body.tenantIds : [];
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+      const result = developerService.bulkSuspendTenants(req.authUser!, ids, reason);
+      await store.flushRemotePersist();
+      res.json(result);
     } catch (err) {
       next(err);
     }
@@ -984,12 +1487,52 @@ app.get(
   }
 );
 
+const createDevApiTokenSchema = z.object({
+  name: z.string().trim().min(2).max(80),
+  scopes: z
+    .array(z.enum(['dev:tenants', 'dev:subscriptions', 'dev:impersonate', 'dev:telemetry']))
+    .min(1),
+  ttlDays: z.number().int().min(1).max(365).optional(),
+});
+
+app.get(
+  '/api/dev/api-tokens',
+  requireDeveloperAuth('dev:telemetry'),
+  (_req: AuthenticatedRequest, res, next) => {
+    try {
+      res.json({ tokens: store.listDeveloperApiTokens() });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 app.post(
-  '/api/dev/impersonate',
-  requireDeveloperAuth('dev:impersonate'),
+  '/api/dev/api-tokens',
+  requireDeveloperAuth('dev:tenants'),
   async (req: AuthenticatedRequest, res, next) => {
     try {
-      const result = await developerService.startImpersonation(req.authUser!, req.body || {});
+      const parsed = createDevApiTokenSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid API token request.' });
+        return;
+      }
+      const created = store.createDeveloperApiToken(req.authUser!, parsed.data);
+      await store.flushRemotePersist();
+      res.status(201).json(created);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.delete(
+  '/api/dev/api-tokens/:id',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const result = store.revokeDeveloperApiToken(req.authUser!, String(req.params.id));
+      await store.flushRemotePersist();
       res.json(result);
     } catch (err) {
       next(err);
@@ -998,17 +1541,72 @@ app.post(
 );
 
 app.post(
-  '/api/dev/impersonate/end',
+  '/api/dev/impersonate',
   requireDeveloperAuth('dev:impersonate'),
-  (req: AuthenticatedRequest, res, next) => {
+  async (req: AuthenticatedRequest, res, next) => {
     try {
-      const result = developerService.stopImpersonation(req.authUser!, req.body || {});
-      res.json(result);
+      const previousDevToken = extractSessionCookieToken(req);
+      const result = await developerService.startImpersonation(req.authUser!, req.body || {});
+      if (previousDevToken) {
+        setDevRestoreCookie(req, res, previousDevToken);
+      }
+      setSessionCookies(req, res, result.token, result.expiresAt);
+      await store.flushRemotePersist();
+      res.json({
+        session: result.session,
+        auditEntry: result.auditEntry,
+      });
     } catch (err) {
       next(err);
     }
   }
 );
+
+app.post('/api/dev/impersonate/end', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    let devActor: TenantUser | null = null;
+    let restoredSession: import('./src/shared/types.ts').AuthSessionInfo | null = null;
+
+    const restoreToken = extractRestoreCookieToken(req);
+    if (restoreToken) {
+      const resolved = resolveLiveSessionFromToken(
+        restoreToken,
+        (userId) => store.getUserById(userId),
+        (tid) => store.getTenantStatusInfo(tid),
+        (sid) => store.getSessionStatus(sid)
+      );
+      if (resolved.ok && isDeveloperRole(resolved.liveUser.role) && !resolved.claims.impersonatedBy) {
+        devActor = resolved.liveUser;
+        if (req.sessionId && req.impersonation) {
+          store.revokeSessionById(req.sessionId);
+        }
+        const reissued = issueBrowserSession(req, res, resolved.liveUser, {
+          tenantName: 'elimuNest Platform Control',
+        });
+        restoredSession = reissued.session;
+        clearDevRestoreCookie(req, res);
+      }
+    } else if (req.authUser && isDeveloperRole(req.authUser.role) && !req.impersonation) {
+      devActor = req.authUser;
+    }
+
+    if (!devActor) {
+      res.status(403).json({
+        error: 'Forbidden: Valid Developer restore session required to exit impersonation.',
+      });
+      return;
+    }
+
+    const result = developerService.stopImpersonation(devActor, req.body || {});
+    await store.flushRemotePersist();
+    res.json({
+      ...result,
+      ...(restoredSession ? { session: restoredSession } : {}),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 app.get(
   '/api/dev/audit-logs',
@@ -1029,6 +1627,7 @@ app.get(
 
 app.get(
   '/api/dev/database/export',
+  expensiveOpLimiter,
   requireDeveloperAuth('dev:telemetry'),
   (req: AuthenticatedRequest, res, next) => {
     try {
@@ -1629,12 +2228,12 @@ app.get('/api/workspace', (req: AuthenticatedRequest, res, next) => {
 });
 
 // Parent: claim another child (admission number + guardian phone on file must both match)
-const parentLinkLimiter = rateLimit({
+const parentLinkLimiter = createDistributedRateLimiter({
+  name: 'parent-link',
   windowMs: 15 * 60 * 1000,
   max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many link attempts. Try again later.' },
+  enforceInTest: true,
+  message: 'Too many link attempts. Try again later.',
 });
 
 app.post('/api/parent/link-child', parentLinkLimiter, (req: AuthenticatedRequest, res, next) => {
@@ -1666,18 +2265,28 @@ app.get('/api/students/audit-logs', ...admissionsGuard, (req: AuthenticatedReque
 
 app.post('/api/students/enroll', ...admissionsGuard, (req: AuthenticatedRequest, res, next) => {
   try {
+    const massCheck = assertNoMassAssignmentKeys(req.body);
+    if (!massCheck.ok) {
+      res.status(400).json({ error: `Field "${massCheck.field}" cannot be set during enrollment.` });
+      return;
+    }
+    const parsed = enrollStudentBodySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid student enrollment payload.' });
+      return;
+    }
     const tenantId = getTenantId(req);
-    const result = store.enrollStudent(tenantId, req.body, req.authUser!);
+    const result = store.enrollStudent(tenantId, parsed.data as any, req.authUser!);
     res.status(201).json(result);
   } catch (err) {
     next(err);
   }
 });
 
-app.post('/api/students/import', ...admissionsGuard, (req: AuthenticatedRequest, res, next) => {
+app.post('/api/students/import', expensiveOpLimiter, ...admissionsGuard, async (req: AuthenticatedRequest, res, next) => {
   try {
     const tenantId = getTenantId(req);
-    const result = store.importStudents(tenantId, req.body || {}, req.authUser!);
+    const result = await store.importStudents(tenantId, req.body || {}, req.authUser!);
     res.status(result.dryRun ? 200 : 201).json(result);
   } catch (err) {
     next(err);
@@ -1880,7 +2489,7 @@ app.delete('/api/timetable/:id', ...timetableGuard, (req: AuthenticatedRequest, 
   }
 });
 
-app.post('/api/timetable/generate', ...timetableGuard, (req: AuthenticatedRequest, res, next) => {
+app.post('/api/timetable/generate', expensiveOpLimiter, ...timetableGuard, (req: AuthenticatedRequest, res, next) => {
   try {
     const tenantId = getTenantId(req);
     const result = store.generateTimetable(tenantId, req.body);
@@ -1960,7 +2569,7 @@ app.post('/api/timetable/lock', ...timetableAdminGuard, (req: AuthenticatedReque
   }
 });
 
-app.post('/api/timetable/solve', ...timetableAdminGuard, (req: AuthenticatedRequest, res, next) => {
+app.post('/api/timetable/solve', expensiveOpLimiter, ...timetableAdminGuard, (req: AuthenticatedRequest, res, next) => {
   try {
     const tenantId = getTenantId(req);
     res.json(store.solveTimetableFromLessons(tenantId, req.body || {}));
@@ -2114,7 +2723,7 @@ app.post('/api/exams/scores', ...examsWriteGuard, (req: AuthenticatedRequest, re
   }
 });
 
-app.post('/api/exams/scores/batch', ...examsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+app.post('/api/exams/scores/batch', expensiveOpLimiter, ...examsWriteGuard, (req: AuthenticatedRequest, res, next) => {
   try {
     const tenantId = getTenantId(req);
     const result = store.saveExamScoresBatch(tenantId, req.body, req.authUser!);
@@ -2895,8 +3504,19 @@ app.get(
 // Finance & Accounting: Expensing
 app.post('/api/finance/expenses', (req: AuthenticatedRequest, res, next) => {
   try {
+    const massCheck = assertNoMassAssignmentKeys(req.body);
+    if (!massCheck.ok) {
+      res.status(400).json({ error: `Field "${massCheck.field}" cannot be mass-assigned on expense creation.` });
+      return;
+    }
+    const parsed = createExpenseBodySchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid expense payload.' });
+      return;
+    }
     const tenantId = getTenantId(req);
-    const expense = store.createExpense(tenantId, req.body, req.authUser!, req.ip);
+    const { status: _ignoredStatus, ...safeExpenseInput } = parsed.data;
+    const expense = store.createExpense(tenantId, safeExpenseInput as any, req.authUser!, req.ip);
     res.status(201).json({ expense });
   } catch (err) {
     next(err);
@@ -3006,7 +3626,7 @@ app.delete('/api/finance/etims/:id', (req: AuthenticatedRequest, res, next) => {
 });
 
 // Finance Controls: M-Pesa & Bank Statement Reconciliation
-app.post('/api/finance/reconciliation/import', (req: AuthenticatedRequest, res, next) => {
+app.post('/api/finance/reconciliation/import', expensiveOpLimiter, (req: AuthenticatedRequest, res, next) => {
   try {
     const tenantId = getTenantId(req);
     const lines = Array.isArray(req.body?.lines) ? req.body.lines : req.body;
@@ -3149,7 +3769,7 @@ app.patch(
       tenantId,
       {
         ...(req.body || {}),
-        approvedBy: req.body?.approvedBy || req.authUser?.fullName || 'Finance Administrator',
+        approvedBy: req.authUser?.fullName || 'Finance Administrator',
       },
       req.authUser!,
       req.ip
@@ -3270,11 +3890,19 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     });
     return;
   }
-  if (err instanceof SmsNotConfiguredError) {
+  if (
+    err instanceof SmsNotConfiguredError ||
+    err instanceof EmailNotConfiguredError ||
+    err instanceof TurnstileNotConfiguredError
+  ) {
     res.status(err.statusCode).json({ error: err.message });
     return;
   }
-  const message = err instanceof Error ? err.message : 'Internal server error';
+  if (err instanceof FileSecurityError || err instanceof ExcelSecurityError) {
+    res.status(err.statusCode).json({ error: err.message, code: err.code });
+    return;
+  }
+  const message = IS_PROD ? 'Internal server error' : err instanceof Error ? err.message : 'Internal server error';
   console.error('API Error:', err);
   res.status(500).json({ error: message });
 });
@@ -3298,6 +3926,13 @@ async function attachFrontend() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
+  }
+
+  const missingSecrets = IS_PROD ? getMissingProductionSecuritySecrets() : [];
+  if (missingSecrets.length > 0) {
+    console.warn(
+      `[elimuNest] WARNING: Production server started in degraded mode (missing ${missingSecrets.join(', ')}). API auth/workspace endpoints will return 503 SERVER_MISCONFIGURED until configured.`
+    );
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {

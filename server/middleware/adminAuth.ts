@@ -1,9 +1,10 @@
-import { createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { NextFunction, Request, Response } from 'express';
 import {
   getModuleAccessLevel,
   type AuthSessionInfo,
+  type DeveloperPermission,
   type ImpersonatorMeta,
   type TenantModulePermission,
   type TenantStatus,
@@ -12,49 +13,203 @@ import {
   validatePasswordStrength,
 } from '../../src/shared/types.ts';
 
+export type { DeveloperPermission };
+
 const scryptAsync = promisify(scrypt);
 
 const USER_TOKEN_PREFIX = 'elimunest_v1';
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-const IMPERSONATION_TTL_MS = 60 * 60 * 1000; // 1 hour scoped support token
-const EPHEMERAL_BOOT_SECRET = randomBytes(32).toString('hex');
-const MIN_SECRET_LENGTH = 32;
+export const DEV_API_TOKEN_PREFIX = 'en_dev_';
+export const SESSION_COOKIE_NAME = 'elimunest_session';
+export const CSRF_COOKIE_NAME = 'elimunest_csrf';
+export const DEV_RESTORE_COOKIE_NAME = 'elimunest_dev_restore';
 
-function getConfiguredSecret(): string | null {
-  const configured =
-    process.env.AUTH_SESSION_SECRET?.trim() || process.env.ADMIN_SESSION_SECRET?.trim();
-  return configured && configured.length >= MIN_SECRET_LENGTH ? configured : null;
+export const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+export const IMPERSONATION_TTL_MS = 60 * 60 * 1000; // 1 hour scoped support token
+const EPHEMERAL_DEV_TEST_SECRET = randomBytes(32).toString('hex');
+export const MIN_SESSION_SECRET_LENGTH = 32;
+
+function getConfiguredSecret(env: NodeJS.ProcessEnv = process.env): string | null {
+  const configured = env.AUTH_SESSION_SECRET?.trim() || env.ADMIN_SESSION_SECRET?.trim();
+  return configured && configured.length >= MIN_SESSION_SECRET_LENGTH ? configured : null;
 }
 
-export function isSessionSecretConfigured(): boolean {
-  return getConfiguredSecret() !== null;
+export function isSessionSecretConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return getConfiguredSecret(env) !== null;
 }
 
-export function assertProductionSessionSecret(): void {
-  if (process.env.NODE_ENV === 'production' && !isSessionSecretConfigured()) {
-    if (process.env.VERCEL) {
-      console.warn(
-        `[elimuNest] WARNING: AUTH_SESSION_SECRET is not set (or shorter than ${MIN_SECRET_LENGTH} characters). Using an ephemeral per-instance secret on Vercel; set AUTH_SESSION_SECRET in Vercel Environment Variables for persistent sessions across cold starts.`
-      );
-      return;
-    }
+/**
+ * Fail-closed guard: in production, AUTH_SESSION_SECRET MUST be explicitly set
+ * to at least 32 characters with no disk or ephemeral fallback.
+ * Enforced at request/session boundaries rather than module import time so the
+ * HTTP server can bind its port and answer health checks if secrets are pending.
+ */
+export function assertProductionSessionSecret(env: NodeJS.ProcessEnv = process.env): void {
+  if (env.NODE_ENV === 'production' && !isSessionSecretConfigured(env)) {
     throw new Error(
-      `[elimuNest] FATAL: AUTH_SESSION_SECRET must be set to at least ${MIN_SECRET_LENGTH} characters in production.`
+      `[elimuNest] FATAL: AUTH_SESSION_SECRET must be set to at least ${MIN_SESSION_SECRET_LENGTH} characters when NODE_ENV=production. Refusing to start without an explicit signing secret.`
     );
   }
 }
-
-assertProductionSessionSecret();
 
 function getSessionSecret(): string {
   const configured = getConfiguredSecret();
   if (configured) return configured;
-  if (process.env.NODE_ENV === 'production' && !process.env.VERCEL) {
+  if (process.env.NODE_ENV === 'production') {
     throw new Error(
-      `[elimuNest] FATAL: AUTH_SESSION_SECRET must be set to at least ${MIN_SECRET_LENGTH} characters in production.`
+      `[elimuNest] FATAL: AUTH_SESSION_SECRET is missing or shorter than ${MIN_SESSION_SECRET_LENGTH} characters in production.`
     );
   }
-  return EPHEMERAL_BOOT_SECRET;
+  return EPHEMERAL_DEV_TEST_SECRET;
+}
+
+export function getSessionSigningSecret(): string {
+  return getSessionSecret();
+}
+
+export function shouldUseSecureCookie(req?: Request): boolean {
+  if (process.env.NODE_ENV === 'production') return true;
+  if (!req) return false;
+  if (req.secure) return true;
+  const forwardedProto = String(req.get('x-forwarded-proto') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return forwardedProto === 'https';
+}
+
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[key] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+export function extractSessionCookieToken(req: Request): string | null {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const val = cookies[SESSION_COOKIE_NAME]?.trim();
+  return val || null;
+}
+
+export function extractRestoreCookieToken(req: Request): string | null {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const val = cookies[DEV_RESTORE_COOKIE_NAME]?.trim();
+  return val || null;
+}
+
+export function extractCsrfCookieToken(req: Request): string | null {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const val = cookies[CSRF_COOKIE_NAME]?.trim();
+  return val || null;
+}
+
+export function shouldUsePartitionedIframeCookie(req?: Request): boolean {
+  if (!shouldUseSecureCookie(req)) return false;
+  const isProd = process.env.NODE_ENV === 'production';
+  const isTest = process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+  return !isProd && !isTest;
+}
+
+function buildCookieOptions(
+  req: Request,
+  options: { httpOnly: boolean; expires?: Date }
+): {
+  httpOnly: boolean;
+  secure: boolean;
+  sameSite: 'lax' | 'none';
+  partitioned?: boolean;
+  path: string;
+  expires?: Date;
+} {
+  const secure = shouldUseSecureCookie(req);
+  const partitioned = shouldUsePartitionedIframeCookie(req);
+  return {
+    httpOnly: options.httpOnly,
+    secure,
+    sameSite: partitioned ? 'none' : 'lax',
+    ...(partitioned ? { partitioned: true } : {}),
+    path: '/',
+    ...(options.expires ? { expires: options.expires } : {}),
+  };
+}
+
+export function setCsrfCookie(req: Request, res: Response, expiresAt?: Date): string {
+  const csrfToken = randomBytes(24).toString('base64url');
+  res.cookie(
+    CSRF_COOKIE_NAME,
+    csrfToken,
+    buildCookieOptions(req, {
+      httpOnly: false,
+      expires: expiresAt ?? new Date(Date.now() + SESSION_TTL_MS),
+    })
+  );
+  return csrfToken;
+}
+
+export function setSessionCookies(
+  req: Request,
+  res: Response,
+  token: string,
+  expiresAtIso: string
+): string {
+  const expiresAt = new Date(expiresAtIso);
+  res.cookie(
+    SESSION_COOKIE_NAME,
+    token,
+    buildCookieOptions(req, {
+      httpOnly: true,
+      expires: expiresAt,
+    })
+  );
+  return setCsrfCookie(req, res, expiresAt);
+}
+
+export function setDevRestoreCookie(req: Request, res: Response, devToken: string): void {
+  res.cookie(
+    DEV_RESTORE_COOKIE_NAME,
+    devToken,
+    buildCookieOptions(req, {
+      httpOnly: true,
+      expires: new Date(Date.now() + IMPERSONATION_TTL_MS),
+    })
+  );
+}
+
+export function clearDevRestoreCookie(req: Request, res: Response): void {
+  res.clearCookie(DEV_RESTORE_COOKIE_NAME, buildCookieOptions(req, { httpOnly: true }));
+}
+
+export function clearAuthCookies(req: Request, res: Response): void {
+  res.clearCookie(SESSION_COOKIE_NAME, buildCookieOptions(req, { httpOnly: true }));
+  res.clearCookie(CSRF_COOKIE_NAME, buildCookieOptions(req, { httpOnly: false }));
+  res.clearCookie(DEV_RESTORE_COOKIE_NAME, buildCookieOptions(req, { httpOnly: true }));
+}
+
+export function hashDeveloperApiToken(rawToken: string): string {
+  return createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+export function generateDeveloperApiToken(): {
+  plaintextToken: string;
+  prefix: string;
+  tokenHash: string;
+} {
+  const secretPart = randomBytes(32).toString('hex');
+  const plaintextToken = `${DEV_API_TOKEN_PREFIX}${secretPart}`;
+  const prefix = plaintextToken.slice(0, DEV_API_TOKEN_PREFIX.length + 8);
+  const tokenHash = hashDeveloperApiToken(plaintextToken);
+  return { plaintextToken, prefix, tokenHash };
 }
 
 export async function hashPassword(password: string): Promise<string> {
@@ -92,17 +247,23 @@ export function generateOneTimePassword(): string {
   return `Otp1-${randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
+export function assertNonProductionSeeding(operation: string): void {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      `Refusing to execute ${operation} when NODE_ENV=production. Demo seeding and bundled snapshots are disabled in production.`
+    );
+  }
+}
+
 export const DEVELOPER_EMAIL = 'developer@elimunest.platform';
-export const DEFAULT_DEV_BOOTSTRAP_PASSWORD = 'ElimuDev2026!';
 
 /**
- * Initial password for the platform Developer account.
- * Read from DEVELOPER_BOOTSTRAP_PASSWORD (set it in .env / the hosting dashboard, never in code).
- * In production without DEVELOPER_BOOTSTRAP_PASSWORD, a random one-time password is generated.
- * In development/preview mode without DEVELOPER_BOOTSTRAP_PASSWORD, a deterministic dev password
- * is used so container restarts never scramble developer access.
+ * Initial password for the platform Developer account in dev/test or explicit env override.
+ * Never falls back to a hardcoded password literal.
+ * In production when DEVELOPER_BOOTSTRAP_PASSWORD is unset, returns null so the operator
+ * must complete the one-time FIRST_RUN_SETUP_TOKEN flow instead of provisioning a default account.
  */
-export function resolveDeveloperBootstrapPassword(): { password: string; fromEnv: boolean } {
+export function resolveDeveloperBootstrapPassword(): { password: string; fromEnv: boolean } | null {
   const fromEnv = (process.env.DEVELOPER_BOOTSTRAP_PASSWORD || '').trim();
   if (fromEnv) {
     const err = validatePasswordStrength(fromEnv);
@@ -112,25 +273,21 @@ export function resolveDeveloperBootstrapPassword(): { password: string; fromEnv
       return { password: fromEnv, fromEnv: true };
     }
   }
-  if (process.env.NODE_ENV !== 'production') {
-    return { password: DEFAULT_DEV_BOOTSTRAP_PASSWORD, fromEnv: false };
+  if (process.env.NODE_ENV === 'production') {
+    return null;
   }
   return { password: generateOneTimePassword(), fromEnv: false };
 }
 
-export type DeveloperPermission =
-  | 'dev:tenants'
-  | 'dev:subscriptions'
-  | 'dev:impersonate'
-  | 'dev:telemetry';
+export const ALL_DEVELOPER_PERMISSIONS: readonly DeveloperPermission[] = [
+  'dev:tenants',
+  'dev:subscriptions',
+  'dev:impersonate',
+  'dev:telemetry',
+];
 
 const DEVELOPER_ROLE_PERMISSIONS: Record<UserRole, ReadonlySet<DeveloperPermission>> = {
-  Developer: new Set<DeveloperPermission>([
-    'dev:tenants',
-    'dev:subscriptions',
-    'dev:impersonate',
-    'dev:telemetry',
-  ]),
+  Developer: new Set<DeveloperPermission>(ALL_DEVELOPER_PERMISSIONS),
   'Group Director': new Set<DeveloperPermission>(),
   'Super Admin': new Set<DeveloperPermission>(),
   Admin: new Set<DeveloperPermission>(),
@@ -154,11 +311,16 @@ export interface AuthenticatedRequest extends Request {
   authUser?: TenantUser;
   adminActor?: AdminActor;
   impersonation?: ImpersonatorMeta;
+  sessionId?: string;
+  authMethod?: 'cookie' | 'api_token';
+  devTokenScopes?: DeveloperPermission[];
+  devApiTokenId?: string;
 }
 
 export type AdminAuthenticatedRequest = AuthenticatedRequest;
 
 export interface UserTokenClaims {
+  sid: string;
   sub: string;
   tenantId: string;
   role: UserRole;
@@ -205,14 +367,23 @@ function signPrefixedPayload(prefix: string, encodedPayload: string): string {
     .digest('base64url');
 }
 
+export interface IssuedSessionResult {
+  token: string;
+  sid: string;
+  expiresAt: string;
+  session: AuthSessionInfo;
+}
+
 export function createUserSessionToken(
   user: TenantUser,
   meta?: { tenantName?: string; emailDomain?: string; impersonator?: ImpersonatorMeta }
-): AuthSessionInfo {
+): IssuedSessionResult {
   const now = Date.now();
   const ttl = meta?.impersonator ? IMPERSONATION_TTL_MS : SESSION_TTL_MS;
   const exp = now + ttl;
+  const sid = randomBytes(16).toString('hex');
   const claims: UserTokenClaims = {
+    sid,
     sub: user.id,
     tenantId: user.tenantId,
     role: user.role,
@@ -225,13 +396,18 @@ export function createUserSessionToken(
   };
   const encodedPayload = Buffer.from(JSON.stringify(claims), 'utf-8').toString('base64url');
   const signature = signPrefixedPayload(USER_TOKEN_PREFIX, encodedPayload);
+  const expiresAt = new Date(exp).toISOString();
   return {
     token: `${USER_TOKEN_PREFIX}.${encodedPayload}.${signature}`,
-    expiresAt: new Date(exp).toISOString(),
-    user,
-    tenantName: meta?.tenantName,
-    emailDomain: meta?.emailDomain,
-    ...(meta?.impersonator ? { impersonator: meta.impersonator } : {}),
+    sid,
+    expiresAt,
+    session: {
+      expiresAt,
+      user,
+      tenantName: meta?.tenantName,
+      emailDomain: meta?.emailDomain,
+      ...(meta?.impersonator ? { impersonator: meta.impersonator } : {}),
+    },
   };
 }
 
@@ -258,6 +434,8 @@ export function verifyUserSessionToken(token: string): UserTokenClaims | null {
     const claims = JSON.parse(raw) as UserTokenClaims;
     if (
       !claims ||
+      typeof claims.sid !== 'string' ||
+      !claims.sid ||
       typeof claims.sub !== 'string' ||
       typeof claims.tenantId !== 'string' ||
       typeof claims.exp !== 'number' ||
@@ -281,11 +459,22 @@ export type ResolvedTenantStatusInfo =
     };
 
 export type TenantStatusResolver = (tenantId: string) => ResolvedTenantStatusInfo | null;
+export type SessionStatusResolver = (sid: string) => {
+  active: boolean;
+  revokedAt?: string;
+  expiresAt?: string;
+} | null;
+export type DeveloperApiTokenResolver = (rawToken: string) => {
+  user: TenantUser;
+  scopes: DeveloperPermission[];
+  tokenId: string;
+} | null;
 
 export function resolveLiveSessionFromToken(
   token: string,
   resolveLiveUser: (userId: string) => TenantUser | null,
-  resolveTenantStatus?: TenantStatusResolver
+  resolveTenantStatus?: TenantStatusResolver,
+  resolveSessionStatus?: SessionStatusResolver
 ): {
   ok: true;
   claims: UserTokenClaims;
@@ -304,6 +493,16 @@ export function resolveLiveSessionFromToken(
     return { ok: false, status: 401, error: 'Session invalid or expired. Please sign in again.' };
   }
 
+  if (resolveSessionStatus) {
+    const sessionState = resolveSessionStatus(claims.sid);
+    if (!sessionState || !sessionState.active || sessionState.revokedAt) {
+      return { ok: false, status: 401, error: 'Session revoked or expired. Please sign in again.' };
+    }
+    if (sessionState.expiresAt && Date.parse(sessionState.expiresAt) <= Date.now()) {
+      return { ok: false, status: 401, error: 'Session expired. Please sign in again.' };
+    }
+  }
+
   const liveUser = resolveLiveUser(claims.sub);
   if (!liveUser || liveUser.status !== 'Active') {
     return { ok: false, status: 401, error: 'Account is disabled or no longer active.' };
@@ -315,7 +514,7 @@ export function resolveLiveSessionFromToken(
     return {
       ok: false,
       status: 401,
-      error: 'Session invalidated after password update. Please sign in again.',
+      error: 'Session invalidated after security update. Please sign in again.',
     };
   }
 
@@ -330,6 +529,14 @@ export function resolveLiveSessionFromToken(
       typeof resolvedStatusRaw === 'string'
         ? resolvedStatusRaw
         : resolvedStatusRaw?.status ?? null;
+    if (statusValue === 'Pending') {
+      return {
+        ok: false,
+        status: 403,
+        code: 'TENANT_PENDING',
+        error: 'This school workspace is pending email verification and platform approval.',
+      };
+    }
     if (statusValue === 'Suspended') {
       const reason =
         typeof resolvedStatusRaw === 'object' && resolvedStatusRaw?.reason
@@ -357,9 +564,15 @@ export function resolveLiveSessionFromToken(
 export function verifyAdminSessionToken(
   token: string,
   resolveLiveUser: (userId: string) => TenantUser | null,
-  resolveTenantStatus?: TenantStatusResolver
+  resolveTenantStatus?: TenantStatusResolver,
+  resolveSessionStatus?: SessionStatusResolver
 ): AdminActor | null {
-  const resolved = resolveLiveSessionFromToken(token, resolveLiveUser, resolveTenantStatus);
+  const resolved = resolveLiveSessionFromToken(
+    token,
+    resolveLiveUser,
+    resolveTenantStatus,
+    resolveSessionStatus
+  );
   if (!resolved.ok) return null;
   const { claims, liveUser } = resolved;
   if (claims.impersonatedBy || !isPrivilegedAdminRole(liveUser.role)) {
@@ -382,10 +595,43 @@ export function extractBearerToken(req: Request): string | null {
 
 export function createUserAuthMiddleware(
   resolveLiveUser: (userId: string) => TenantUser | null,
-  resolveTenantStatus?: TenantStatusResolver
+  resolveTenantStatus?: TenantStatusResolver,
+  resolveSessionStatus?: SessionStatusResolver,
+  resolveDeveloperApiToken?: DeveloperApiTokenResolver
 ) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    const token = extractBearerToken(req);
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      if (!bearer.startsWith(DEV_API_TOKEN_PREFIX) || !resolveDeveloperApiToken) {
+        res.status(401).json({
+          error:
+            'Bearer user session tokens are disabled. Authenticate with an HttpOnly session cookie or a scoped Developer API token.',
+        });
+        return;
+      }
+      const apiTokenAuth = resolveDeveloperApiToken(bearer);
+      if (!apiTokenAuth || !isDeveloperRole(apiTokenAuth.user.role) || apiTokenAuth.user.status !== 'Active') {
+        res.status(401).json({
+          error: 'Developer API token is invalid, expired, or revoked.',
+        });
+        return;
+      }
+      req.authUser = apiTokenAuth.user;
+      req.authMethod = 'api_token';
+      req.devTokenScopes = apiTokenAuth.scopes;
+      req.devApiTokenId = apiTokenAuth.tokenId;
+      req.adminActor = {
+        id: apiTokenAuth.user.id,
+        tenantId: apiTokenAuth.user.tenantId,
+        role: apiTokenAuth.user.role,
+        email: apiTokenAuth.user.email,
+        name: apiTokenAuth.user.fullName,
+      };
+      next();
+      return;
+    }
+
+    const token = extractSessionCookieToken(req);
     if (!token) {
       res.status(401).json({
         error:
@@ -394,7 +640,12 @@ export function createUserAuthMiddleware(
       return;
     }
 
-    const resolved = resolveLiveSessionFromToken(token, resolveLiveUser, resolveTenantStatus);
+    const resolved = resolveLiveSessionFromToken(
+      token,
+      resolveLiveUser,
+      resolveTenantStatus,
+      resolveSessionStatus
+    );
     if (!resolved.ok) {
       res.status(resolved.status).json({
         error: resolved.error,
@@ -439,6 +690,8 @@ export function createUserAuthMiddleware(
     }
 
     req.authUser = liveUser;
+    req.authMethod = 'cookie';
+    req.sessionId = claims.sid;
     if (claims.impersonatedBy) {
       req.impersonation = claims.impersonatedBy;
     }
@@ -526,6 +779,22 @@ export function requireDeveloperAuth(requiredPermission?: DeveloperPermission) {
       return;
     }
 
+    if (req.authMethod === 'api_token') {
+      const scopes = req.devTokenScopes || [];
+      if (requiredPermission && !scopes.includes(requiredPermission)) {
+        res.status(403).json({
+          error: `Forbidden: Developer API token is missing required scope "${requiredPermission}".`,
+        });
+        return;
+      }
+      if (!requiredPermission && scopes.length === 0) {
+        res.status(403).json({
+          error: 'Forbidden: Developer API token carries no active scopes.',
+        });
+        return;
+      }
+    }
+
     if (requiredPermission && !hasDeveloperPermission(authUser.role, requiredPermission)) {
       res.status(403).json({
         error: `Forbidden: Missing required developer permission claim "${requiredPermission}".`,
@@ -576,16 +845,23 @@ export function requireGroupDirectorAuth() {
 export function requireAdminAuth(
   allowedRoles: UserRole[] = ['Super Admin', 'Admin'],
   resolveLiveUser?: (userId: string) => TenantUser | null,
-  resolveTenantStatus?: TenantStatusResolver
+  resolveTenantStatus?: TenantStatusResolver,
+  resolveSessionStatus?: SessionStatusResolver
 ) {
   const allowedSet = new Set<UserRole>(allowedRoles);
   return (req: AdminAuthenticatedRequest, res: Response, next: NextFunction) => {
     let actor = req.adminActor;
 
     if (!actor && resolveLiveUser) {
-      const token = extractBearerToken(req);
+      const token = extractSessionCookieToken(req);
       if (token) {
-        actor = verifyAdminSessionToken(token, resolveLiveUser, resolveTenantStatus) ?? undefined;
+        actor =
+          verifyAdminSessionToken(
+            token,
+            resolveLiveUser,
+            resolveTenantStatus,
+            resolveSessionStatus
+          ) ?? undefined;
       }
     }
 

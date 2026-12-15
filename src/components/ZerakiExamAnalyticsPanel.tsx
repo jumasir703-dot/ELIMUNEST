@@ -1,5 +1,4 @@
 import { useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -18,7 +17,11 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { createBrandedWorksheetFromObjects } from '../lib/documentBranding';
+import {
+  createBrandedWorksheetFromObjects,
+  downloadExcelWorkbook,
+  type BrandedWorkbookSheet,
+} from '../lib/documentBranding';
 import { downloadExamBroadsheetPdf } from '../lib/pdfDocuments';
 import {
   buildGradeAnalyticsReport,
@@ -280,13 +283,13 @@ export function ZerakiExamAnalyticsPanel({
     }
   }
 
-  function handleExportAnalyticsPack() {
+  async function handleExportAnalyticsPack() {
     if (!activeCycle) {
       onNotify('Create or select an exam cycle first.', 'error');
       return;
     }
 
-    const wb = XLSX.utils.book_new();
+    const sheets: BrandedWorkbookSheet[] = [];
     const scopeLabel =
       effectiveStreamFilter === 'All' ? 'All Streams' : `Stream ${effectiveStreamFilter}`;
     const baselineLabel = baselineCycle ? `vs ${baselineCycle.title}` : 'No baseline comparison';
@@ -320,16 +323,15 @@ export function ZerakiExamAnalyticsPanel({
       return base;
     });
 
-    XLSX.utils.book_append_sheet(
-      wb,
-      createBrandedWorksheetFromObjects(
+    sheets.push({
+      ...createBrandedWorksheetFromObjects(
         tenant,
         `${activeCycle.title} — Merit Broadsheet (${selectedGrade} · ${scopeLabel})`,
         meritRows,
         { extraMeta: [baselineLabel] }
       ),
-      'Merit List'
-    );
+      name: 'Merit List',
+    });
 
     // Sheet 2: Subject x Grade Distribution Matrix
     const matrixRows = report.subjectMatrix.map((row) => {
@@ -349,16 +351,15 @@ export function ZerakiExamAnalyticsPanel({
       return rec;
     });
 
-    XLSX.utils.book_append_sheet(
-      wb,
-      createBrandedWorksheetFromObjects(
+    sheets.push({
+      ...createBrandedWorksheetFromObjects(
         tenant,
         `${activeCycle.title} — Subject Grade Distribution (${selectedGrade} · ${scopeLabel})`,
         matrixRows,
         { extraMeta: [baselineLabel] }
       ),
-      'Grade Matrix'
-    );
+      name: 'Grade Matrix',
+    });
 
     // Sheet 3: Stream Comparison
     const streamRows = [...report.streamComparisons, report.overallStreamSummary].map((s) => ({
@@ -376,15 +377,14 @@ export function ZerakiExamAnalyticsPanel({
       'Dev vs Prior (%)': formatDeviation(s.deviation),
     }));
 
-    XLSX.utils.book_append_sheet(
-      wb,
-      createBrandedWorksheetFromObjects(
+    sheets.push({
+      ...createBrandedWorksheetFromObjects(
         tenant,
         `${activeCycle.title} — Stream Comparison (${selectedGrade})`,
         streamRows
       ),
-      'Stream Comparison'
-    );
+      name: 'Stream Comparison',
+    });
 
     // Sheet 4: Teacher & Department Analysis
     const teacherRows = report.teacherAnalysis.map((t) => ({
@@ -402,15 +402,14 @@ export function ZerakiExamAnalyticsPanel({
       'Dev (%)': formatDeviation(t.deviation),
     }));
 
-    XLSX.utils.book_append_sheet(
-      wb,
-      createBrandedWorksheetFromObjects(
+    sheets.push({
+      ...createBrandedWorksheetFromObjects(
         tenant,
         `${activeCycle.title} — Teacher & Subject Accountability (${selectedGrade})`,
         teacherRows
       ),
-      'Teacher Analysis'
-    );
+      name: 'Teacher Analysis',
+    });
 
     // Sheet 5: Missing Marks Audit
     const missingRows: Array<Record<string, string | number>> =
@@ -434,20 +433,19 @@ export function ZerakiExamAnalyticsPanel({
             },
           ];
 
-    XLSX.utils.book_append_sheet(
-      wb,
-      createBrandedWorksheetFromObjects(
+    sheets.push({
+      ...createBrandedWorksheetFromObjects(
         tenant,
         `${activeCycle.title} — Missing Marks Audit (${selectedGrade} · ${scopeLabel})`,
         missingRows
       ),
-      'Missing Marks Audit'
-    );
+      name: 'Missing Marks Audit',
+    });
 
     const safeFile = `${tenant.slug}-${activeCycle.title}-${selectedGrade}-zeraki-analytics`
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
       .toLowerCase();
-    XLSX.writeFile(wb, `${safeFile}.xlsx`);
+    await downloadExcelWorkbook(sheets, `${safeFile}.xlsx`);
     onNotify(
       `Exported 5-sheet branded Zeraki Analytics workbook for ${selectedGrade} (${scopeLabel}).`
     );

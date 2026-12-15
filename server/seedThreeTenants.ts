@@ -34,7 +34,11 @@ import {
   type TimetableLesson,
   type TimetableSlot,
 } from '../src/shared/types.ts';
-import { hashPasswordSync } from './middleware/adminAuth.ts';
+import {
+  assertNonProductionSeeding,
+  generateOneTimePassword,
+  hashPasswordSync,
+} from './middleware/adminAuth.ts';
 import { solveTimetable, type SolverDay } from './lib/timetableSolver.ts';
 import {
   buildDefaultAcademicsForTenant,
@@ -179,32 +183,6 @@ export const DISTRIBUTED_TARGET_TEACHERS_PER_TENANT = 348;
 export const DISTRIBUTED_TARGET_LESSONS_PER_TENANT = 348;
 export const DISTRIBUTED_TARGET_NON_TEACHING_PER_TENANT = 80;
 export const DISTRIBUTED_TARGET_WEEKLY_PERIODS_PER_TENANT = 1524;
-
-export const THREE_TENANT_DEFAULT_PASSWORDS: Record<string, string> = {
-  'amina.hassan@mombasahorizon.ac.ke': 'HorizonAdmin2026!',
-  'salim.bakari@mombasahorizon.ac.ke': 'HorizonReg2026!',
-  'bursar@mombasahorizon.ac.ke': 'HorizonBursar2026!',
-  'rashid.omar@mombasahorizon.ac.ke': 'HorizonBudget2026!',
-  'halima.swaleh@mombasahorizon.ac.ke': 'HorizonTeach2026!',
-  'david.katana@mombasahorizon.ac.ke': 'HorizonTeach2026!',
-  'parent.kamau@mombasahorizon.ac.ke': 'HorizonParent2026!',
-
-  'george.odhiambo@kisumulakeside.ac.ke': 'LakesideAdmin2026!',
-  'caroline.achieng@kisumulakeside.ac.ke': 'LakesideReg2026!',
-  'bursar@kisumulakeside.ac.ke': 'LakesideBursar2026!',
-  'pamela.anyango@kisumulakeside.ac.ke': 'LakesideBudget2026!',
-  'millicent.akinyi@kisumulakeside.ac.ke': 'LakesideTeach2026!',
-  'victor.omondi@kisumulakeside.ac.ke': 'LakesideTeach2026!',
-  'parent.kamau@kisumulakeside.ac.ke': 'LakesideParent2026!',
-
-  'daniel.kipchirchir@eldorethighland.ac.ke': 'HighlandAdmin2026!',
-  'mercy.chebet@eldorethighland.ac.ke': 'HighlandReg2026!',
-  'bursar@eldorethighland.ac.ke': 'HighlandBursar2026!',
-  'joyce.jepkosgei@eldorethighland.ac.ke': 'HighlandBudget2026!',
-  'esther.chepkoech@eldorethighland.ac.ke': 'HighlandTeach2026!',
-  'caleb.kiprop@eldorethighland.ac.ke': 'HighlandTeach2026!',
-  'parent.kamau@eldorethighland.ac.ke': 'HighlandParent2026!',
-};
 
 const CBC_GRADES = [
   'Playgroup',
@@ -505,6 +483,7 @@ export function distributeStRaphaelIntoThreeTenantsIfNeeded(
   state: DatabaseState,
   helpers: DistributedSeedHelpers
 ): { changed: boolean; credentials: DistributedCredential[] } {
+  assertNonProductionSeeding('distributeStRaphaelIntoThreeTenantsIfNeeded');
   if (
     state.tenants.some(
       (t) =>
@@ -772,7 +751,7 @@ export function distributeStRaphaelIntoThreeTenantsIfNeeded(
     ];
 
     for (const uSpec of userSpecs) {
-      const pw = THREE_TENANT_DEFAULT_PASSWORDS[uSpec.email] || 'SchoolPass2026!';
+      const pw = generateOneTimePassword();
       credentials.push({
         email: uSpec.email,
         role: `${uSpec.role} (${spec.name})`,

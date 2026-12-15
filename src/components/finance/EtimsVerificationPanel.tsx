@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import * as XLSX from 'xlsx';
 import { Download, ShieldCheck, Trash2 } from 'lucide-react';
-import { createBrandedWorksheetFromObjects } from '../../lib/documentBranding';
+import {
+  createBrandedWorksheetFromObjects,
+  downloadExcelWorkbook,
+} from '../../lib/documentBranding';
 import { saasApi } from '../../lib/api';
 import { formatCurrency, formatDateShort } from '../../lib/format';
 import type { FinanceControlPanelProps } from './types';
@@ -90,7 +92,7 @@ export function EtimsVerificationPanel({
     }
   }
 
-  function handleExportEtimsExcel() {
+  async function handleExportEtimsExcel() {
     if (etimsChecks.length === 0) {
       onNotify('No eTIMS verification records to export.', 'error');
       return;
@@ -117,9 +119,10 @@ export function EtimsVerificationPanel({
         colWidths: [18, 28, 16, 22, 14, 16, 14, 16, 18, 34, 20],
       }
     );
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'eTIMS Verification');
-    XLSX.writeFile(wb, `${tenant.slug}-etims-checks-${new Date().toISOString().slice(0, 10)}.xlsx`);
+    await downloadExcelWorkbook(
+      [{ ...ws, name: 'eTIMS Verification' }],
+      `${tenant.slug}-etims-checks-${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
     onNotify(`Exported ${etimsChecks.length} eTIMS records to Excel.`);
   }
 
