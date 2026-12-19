@@ -808,7 +808,8 @@ export class PlatformDeveloperService {
   restoreDatabaseSnapshot(
     actor: TenantUser,
     rawSnapshot: unknown,
-    mode?: 'replace' | 'merge'
+    mode?: 'replace' | 'merge',
+    options?: { preserveSessionId?: string; skipClone?: boolean }
   ): {
     restoredTenants: number;
     restoredUsers: number;
@@ -816,7 +817,13 @@ export class PlatformDeveloperService {
     auditEntry: AdminAuditEntry;
   } {
     const verified = this.assertDeveloperActor(actor);
-    const summary = this.store.restoreDatabaseState(rawSnapshot, mode ? { mode } : undefined);
+    const summary = this.store.restoreDatabaseState(rawSnapshot, {
+      ...(mode ? { mode } : {}),
+      preserveSessionId: options?.preserveSessionId,
+      preserveUserId: verified.id,
+      skipPersist: true,
+      skipClone: options?.skipClone,
+    });
     const auditEntry = this.recordAudit(
       verified,
       'RESTORE_DATABASE',

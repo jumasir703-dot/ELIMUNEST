@@ -1680,7 +1680,12 @@ app.post(
         bodyMode = (req.body as { mode: 'merge' | 'replace' }).mode;
       }
 
-      const result = developerService.restoreDatabaseSnapshot(req.authUser!, payload, bodyMode);
+      const result = developerService.restoreDatabaseSnapshot(
+        req.authUser!,
+        payload,
+        bodyMode,
+        { preserveSessionId: req.sessionId, skipClone: true }
+      );
       await store.flushRemotePersist();
       res.json(result);
     } catch (err) {

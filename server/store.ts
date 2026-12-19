@@ -647,7 +647,9 @@ export class TenantStore {
                 );
 
                 const assembledRaw = reassembleDatabaseState(platform, tenantSlices);
-                const assembled = decryptSensitiveStateFromStorage(assembledRaw);
+                const assembled = decryptSensitiveStateFromStorage(assembledRaw, process.env, {
+                  inPlace: true,
+                });
                 const { state: migrated } = this.migrateAndNormalizeState(assembled, false);
                 this.lastKvPartitionHashes.clear();
                 this.lastKvPartitionHashes.set('platform', manifest.platformSha256 || '');
@@ -667,7 +669,11 @@ export class TenantStore {
           // 2. Fallback: read legacy v1 single-key KV snapshot and upgrade to partitioned v2
           const legacyRaw = await this.kvGetRaw(kv, KV_STATE_KEY);
           if (legacyRaw) {
-            const parsed = decryptSensitiveStateFromStorage(JSON.parse(legacyRaw) as DatabaseState);
+            const parsed = decryptSensitiveStateFromStorage(
+              JSON.parse(legacyRaw) as DatabaseState,
+              process.env,
+              { inPlace: true }
+            );
             if (
               parsed &&
               Array.isArray(parsed.tenants) &&
@@ -792,7 +798,11 @@ export class TenantStore {
       const sourceFile = candidateFiles.find((filePath) => fs.existsSync(filePath)) || null;
       if (sourceFile) {
         const raw = fs.readFileSync(sourceFile, 'utf-8');
-        const parsed = decryptSensitiveStateFromStorage(JSON.parse(raw) as DatabaseState);
+        const parsed = decryptSensitiveStateFromStorage(
+          JSON.parse(raw) as DatabaseState,
+          process.env,
+          { inPlace: true }
+        );
         if (parsed && Array.isArray(parsed.tenants)) {
           const { state: migrated, dirty } = this.migrateAndNormalizeState(
             parsed,
@@ -2188,7 +2198,13 @@ export class TenantStore {
 
   restoreDatabaseState(
     rawInput: unknown,
-    options?: { mode?: 'replace' | 'merge' }
+    options?: {
+      mode?: 'replace' | 'merge';
+      preserveSessionId?: string;
+      preserveUserId?: string;
+      skipPersist?: boolean;
+      skipClone?: boolean;
+    }
   ): {
     restoredTenants: number;
     restoredUsers: number;
@@ -2205,7 +2221,9 @@ export class TenantStore {
       const merged = mergeTenantPartitionIntoState(this.state, backup.tenantPartition);
       const { state: migrated } = this.migrateAndNormalizeState(merged, true);
       this.state = migrated;
-      this.persist(migrated);
+      if (!options?.skipPersist) {
+        this.persist(migrated);
+      }
       this.syncTenant(backup.tenantPartition.tenant.id, 'database:restored');
       return {
         restoredTenants: 1,
@@ -2230,7 +2248,9 @@ export class TenantStore {
       );
     }
 
-    const cloned = JSON.parse(JSON.stringify(candidate)) as DatabaseState;
+    const cloned = options?.skipClone
+      ? (candidate as DatabaseState)
+      : (JSON.parse(JSON.stringify(candidate)) as DatabaseState);
     if (options?.mode === 'merge') {
       const { tenants: incomingTenants } = partitionDatabaseState(cloned);
       let working = this.state;
@@ -2239,7 +2259,9 @@ export class TenantStore {
       }
       const { state: migrated } = this.migrateAndNormalizeState(working, true);
       this.state = migrated;
-      this.persist(migrated);
+      if (!options?.skipPersist) {
+        this.persist(migrated);
+      }
       for (const [tid] of incomingTenants) {
         this.syncTenant(tid, 'database:restored');
       }
@@ -2250,9 +2272,54 @@ export class TenantStore {
       };
     }
 
+    // Preserve active caller session, Developer credentials, and existing API tokens across full restore
+    // so restoring a backup onto a fresh deployment does not immediately invalidate the operator's login.
+    const liveUsers = this.state.users || [];
+    const liveSessions = this.state.activeSessions || [];
+    const liveApiTokens = this.state.developerApiTokens || [];
+    const liveCallerUser = options?.preserveUserId
+      ? liveUsers.find((u) => u.id === options.preserveUserId)
+      : undefined;
+    const liveCallerSession = options?.preserveSessionId
+      ? liveSessions.find((s) => s.sid === options.preserveSessionId)
+      : undefined;
+
     const { state: migrated } = this.migrateAndNormalizeState(cloned, true);
+
+    if (liveCallerUser) {
+      migrated.users = migrated.users || [];
+      const matchIdx = migrated.users.findIndex(
+        (u) =>
+          u.id === liveCallerUser.id ||
+          u.email.toLowerCase() === liveCallerUser.email.toLowerCase()
+      );
+      if (matchIdx >= 0) {
+        migrated.users[matchIdx] = { ...liveCallerUser };
+      } else {
+        migrated.users.push({ ...liveCallerUser });
+      }
+    }
+
+    if (liveCallerSession) {
+      migrated.activeSessions = migrated.activeSessions || [];
+      if (!migrated.activeSessions.some((s) => s.sid === liveCallerSession.sid)) {
+        migrated.activeSessions.push({ ...liveCallerSession });
+      }
+    }
+
+    if (liveApiTokens.length > 0) {
+      migrated.developerApiTokens = migrated.developerApiTokens || [];
+      for (const tok of liveApiTokens) {
+        if (!migrated.developerApiTokens.some((t) => t.id === tok.id)) {
+          migrated.developerApiTokens.push({ ...tok });
+        }
+      }
+    }
+
     this.state = migrated;
-    this.persist(migrated);
+    if (!options?.skipPersist) {
+      this.persist(migrated);
+    }
 
     migrated.tenants.forEach((t) => {
       this.syncTenant(t.id, 'database:restored');

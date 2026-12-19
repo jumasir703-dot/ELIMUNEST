@@ -167,52 +167,108 @@ export function decryptFieldValue(
 function transformDatabasePiiFields<T extends SensitiveDatabaseStateShape>(
   state: T,
   mode: 'encrypt' | 'decrypt',
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { inPlace?: boolean }
 ): T {
   const fn = mode === 'encrypt' ? encryptFieldValue : decryptFieldValue;
-  const cloned = JSON.parse(JSON.stringify(state)) as T;
+  const inPlace = Boolean(options?.inPlace);
+  const target: T = inPlace ? state : { ...state };
 
-  if (Array.isArray(cloned.students)) {
-    for (const s of cloned.students) {
+  if (Array.isArray(state.students)) {
+    const out = inPlace ? state.students : new Array(state.students.length);
+    for (let i = 0; i < state.students.length; i += 1) {
+      const src = state.students[i];
+      if (!src) {
+        out[i] = src;
+        continue;
+      }
+      const s = inPlace ? src : { ...src };
       if (s.dateOfBirth) s.dateOfBirth = fn(s.dateOfBirth, env);
       if (s.upi) s.upi = fn(s.upi, env);
       if (s.guardianName) s.guardianName = fn(s.guardianName, env);
       if (s.guardianPhone) s.guardianPhone = fn(s.guardianPhone, env);
       if (s.guardianEmail) s.guardianEmail = fn(s.guardianEmail, env);
+      out[i] = s;
     }
+    target.students = out;
   }
 
-  if (Array.isArray(cloned.tenants)) {
-    for (const t of cloned.tenants) {
-      if (Array.isArray(t.teachers)) {
-        for (const tc of t.teachers) {
+  if (Array.isArray(state.tenants)) {
+    const outTenants = inPlace ? state.tenants : new Array(state.tenants.length);
+    for (let i = 0; i < state.tenants.length; i += 1) {
+      const srcT = state.tenants[i];
+      if (!srcT) {
+        outTenants[i] = srcT;
+        continue;
+      }
+      const t = inPlace ? srcT : { ...srcT };
+      if (Array.isArray(srcT.teachers)) {
+        const outTc = inPlace ? srcT.teachers : new Array(srcT.teachers.length);
+        for (let j = 0; j < srcT.teachers.length; j += 1) {
+          const srcTc = srcT.teachers[j];
+          if (!srcTc) {
+            outTc[j] = srcTc;
+            continue;
+          }
+          const tc = inPlace ? srcTc : { ...srcTc };
           if (tc.email) tc.email = fn(tc.email, env);
           if (tc.phone) tc.phone = fn(tc.phone, env);
+          outTc[j] = tc;
         }
+        t.teachers = outTc;
       }
-      if (Array.isArray(t.nonTeachingStaff)) {
-        for (const nts of t.nonTeachingStaff) {
+      if (Array.isArray(srcT.nonTeachingStaff)) {
+        const outNts = inPlace ? srcT.nonTeachingStaff : new Array(srcT.nonTeachingStaff.length);
+        for (let j = 0; j < srcT.nonTeachingStaff.length; j += 1) {
+          const srcNts = srcT.nonTeachingStaff[j];
+          if (!srcNts) {
+            outNts[j] = srcNts;
+            continue;
+          }
+          const nts = inPlace ? srcNts : { ...srcNts };
           if (nts.email) nts.email = fn(nts.email, env);
           if (nts.phone) nts.phone = fn(nts.phone, env);
+          outNts[j] = nts;
         }
+        t.nonTeachingStaff = outNts;
       }
+      outTenants[i] = t;
     }
+    target.tenants = outTenants;
   }
 
-  if (Array.isArray(cloned.payrollEntries)) {
-    for (const p of cloned.payrollEntries) {
+  if (Array.isArray(state.payrollEntries)) {
+    const out = inPlace ? state.payrollEntries : new Array(state.payrollEntries.length);
+    for (let i = 0; i < state.payrollEntries.length; i += 1) {
+      const src = state.payrollEntries[i];
+      if (!src) {
+        out[i] = src;
+        continue;
+      }
+      const p = inPlace ? src : { ...src };
       if (p.staffName) p.staffName = fn(p.staffName, env);
       if (p.designation) p.designation = fn(p.designation, env);
+      out[i] = p;
     }
+    target.payrollEntries = out;
   }
 
-  if (Array.isArray(cloned.mpesaTransactions)) {
-    for (const m of cloned.mpesaTransactions) {
+  if (Array.isArray(state.mpesaTransactions)) {
+    const out = inPlace ? state.mpesaTransactions : new Array(state.mpesaTransactions.length);
+    for (let i = 0; i < state.mpesaTransactions.length; i += 1) {
+      const src = state.mpesaTransactions[i];
+      if (!src) {
+        out[i] = src;
+        continue;
+      }
+      const m = inPlace ? src : { ...src };
       if (m.msisdn) m.msisdn = fn(m.msisdn, env);
+      out[i] = m;
     }
+    target.mpesaTransactions = out;
   }
 
-  return cloned;
+  return target;
 }
 
 export function encryptSensitiveStateForStorage<T extends SensitiveDatabaseStateShape>(
@@ -230,7 +286,8 @@ export function encryptSensitiveStateForStorage<T extends SensitiveDatabaseState
 
 export function decryptSensitiveStateFromStorage<T extends SensitiveDatabaseStateShape>(
   state: T,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  options?: { inPlace?: boolean }
 ): T {
-  return transformDatabasePiiFields(state, 'decrypt', env);
+  return transformDatabasePiiFields(state, 'decrypt', env, options);
 }
