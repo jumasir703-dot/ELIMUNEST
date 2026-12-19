@@ -1,9 +1,9 @@
 {
   "formatVersion": 2,
-  "exportedAt": "2026-12-08T18:03:14.698Z",
+  "exportedAt": "2026-12-19T11:35:38.387Z",
   "platformFile": "platform.json.gz",
-  "platformSha256": "5d668848911a8c18d5f9aa5977f61da88ad2d9681e5fdcc827fdd857ef26f786",
-  "platformCompressedBytes": 1061,
+  "platformSha256": "af0804de875a66bb8e5d1e2758fab946848a1793d5b7d0810f901c791688c0f9",
+  "platformCompressedBytes": 1060,
   "tenantCount": 12,
   "tenants": [
     {
@@ -12,17 +12,17 @@
       "slug": "oakridge-prep",
       "status": "Active",
       "file": "tenants/tenant-oakridge.json.gz",
-      "sha256": "60703a3e89e2285410cb6f2f78181eb6e78904f6a973cd0041423cf61eb4c3b4",
-      "uncompressedBytes": 4309469,
-      "compressedBytes": 192508,
+      "sha256": "acc29eacac42e71702ae262b22a6dd0bd162dac63bf852e41a800cefb62a8d51",
+      "uncompressedBytes": 3994271,
+      "compressedBytes": 183735,
       "counts": {
         "users": 8,
-        "students": 622,
-        "teachers": 92,
-        "invoices": 745,
-        "examResults": 5400,
+        "students": 632,
+        "teachers": 94,
+        "invoices": 665,
+        "examResults": 4869,
         "timetable": 762,
-        "payrollEntries": 244
+        "payrollEntries": 252
       }
     },
     {
@@ -31,36 +31,36 @@
       "slug": "westfield-stem",
       "status": "Active",
       "file": "tenants/tenant-westfield.json.gz",
-      "sha256": "e8b85a3ed4676cb57fc07a7786ab76fdd32dbb0dd2823c7af988755ae8f5fd7b",
-      "uncompressedBytes": 3848063,
-      "compressedBytes": 166221,
+      "sha256": "debf71a8277e894d8a2d22ef32f1855e95cb5378568be19e573b1a1cf66083fd",
+      "uncompressedBytes": 3390224,
+      "compressedBytes": 156010,
       "counts": {
         "users": 7,
-        "students": 582,
-        "teachers": 85,
-        "invoices": 659,
-        "examResults": 4812,
+        "students": 591,
+        "teachers": 87,
+        "invoices": 542,
+        "examResults": 3975,
         "timetable": 480,
-        "payrollEntries": 226
+        "payrollEntries": 232
       }
     },
     {
       "id": "tenant-stjude",
       "name": "St. Jude International School",
       "slug": "st-jude-intl",
-      "status": "Active",
+      "status": "Suspended",
       "file": "tenants/tenant-stjude.json.gz",
-      "sha256": "574bff5ca9a5098011c887bf548d6bbd8bf480f591db1381e7edbe2e83156ad6",
-      "uncompressedBytes": 2784917,
-      "compressedBytes": 132169,
+      "sha256": "a5ddfb78c09a29ef897ae7a506db046cc3261b3ea845944450280d646759cefa",
+      "uncompressedBytes": 2557584,
+      "compressedBytes": 129268,
       "counts": {
         "users": 7,
-        "students": 391,
-        "teachers": 62,
-        "invoices": 454,
-        "examResults": 3320,
+        "students": 398,
+        "teachers": 64,
+        "invoices": 411,
+        "examResults": 2877,
         "timetable": 381,
-        "payrollEntries": 164
+        "payrollEntries": 170
       }
     },
     {
@@ -69,17 +69,17 @@
       "slug": "st-raphael",
       "status": "Active",
       "file": "tenants/tenant-st-raphael-ddd9.json.gz",
-      "sha256": "7f02e9beffd6ca067a5791f6f7227db4bd06c054cc8e730e4d42850535b86b6e",
-      "uncompressedBytes": 10326031,
-      "compressedBytes": 403948,
+      "sha256": "2480824eb486f652570096495903378b436159fad0442772ee5027124de55458",
+      "uncompressedBytes": 9734854,
+      "compressedBytes": 409698,
       "counts": {
         "users": 7,
-        "students": 1651,
-        "teachers": 225,
-        "invoices": 1941,
-        "examResults": 14052,
+        "students": 1679,
+        "teachers": 231,
+        "invoices": 1782,
+        "examResults": 12884,
         "timetable": 1524,
-        "payrollEntries": 586
+        "payrollEntries": 606
       }
     },
     {
@@ -88,17 +88,17 @@
       "slug": "mombasa-horizon",
       "status": "Active",
       "file": "tenants/tenant-horizon-coast.json.gz",
-      "sha256": "19df38bc8f7ee7fc2aa22ee7ab1d7868a6e66159d0144531b2b2cac75117806f",
-      "uncompressedBytes": 10569012,
-      "compressedBytes": 415587,
+      "sha256": "7cb16e4417dae5769a94d17fb8569f502ad98b82929bfad25d59a24de11df573",
+      "uncompressedBytes": 10569740,
+      "compressedBytes": 440749,
       "counts": {
         "users": 7,
-        "students": 1721,
-        "teachers": 230,
-        "invoices": 2001,
-        "examResults": 14520,
+        "students": 1750,
+        "teachers": 236,
+        "invoices": 1967,
+        "examResults": 14369,
         "timetable": 1524,
-        "payrollEntries": 596
+        "payrollEntries": 616
       }
     },
     {
@@ -107,17 +107,17 @@
       "slug": "kisumu-lakeside",
       "status": "Active",
       "file": "tenants/tenant-lakeside-kisumu.json.gz",
-      "sha256": "28794bc08df2c881b7825276c7799d627ce7226e49928ee7ff9139b88bc3639a",
-      "uncompressedBytes": 10470630,
-      "compressedBytes": 409230,
+      "sha256": "79c102e20bb2ff07eda4c649d45fdce1a320c794c83ec4f4d10592410b95ebee",
+      "uncompressedBytes": 10929558,
+      "compressedBytes": 448389,
       "counts": {
         "users": 7,
-        "students": 1681,
-        "teachers": 228,
-        "invoices": 1957,
-        "examResults": 14249,
+        "students": 1709,
+        "teachers": 234,
+        "invoices": 2041,
+        "examResults": 14781,
         "timetable": 1524,
-        "payrollEntries": 588
+        "payrollEntries": 608
       }
     },
     {
@@ -126,17 +126,17 @@
       "slug": "eldoret-highland",
       "status": "Active",
       "file": "tenants/tenant-highland-eldoret.json.gz",
-      "sha256": "6ceaa9064ac34b8eff33ba6850bcbf2e0f5db6edf206e7b716e7585b72b03d13",
-      "uncompressedBytes": 10269312,
-      "compressedBytes": 397801,
+      "sha256": "76044c5f9aca9a8c0cb8b1fe1f562ded98104e5149edfae4ac29d11c9cb2e642",
+      "uncompressedBytes": 11028516,
+      "compressedBytes": 452380,
       "counts": {
         "users": 7,
-        "students": 1641,
-        "teachers": 224,
-        "invoices": 1920,
-        "examResults": 13939,
+        "students": 1668,
+        "teachers": 230,
+        "invoices": 2083,
+        "examResults": 15107,
         "timetable": 1524,
-        "payrollEntries": 578
+        "payrollEntries": 596
       }
     },
     {
@@ -145,17 +145,17 @@
       "slug": "nyeri-senior",
       "status": "Active",
       "file": "tenants/tenant-nyeri-senior.json.gz",
-      "sha256": "5345c1829ae26e749bcf0e1043d4be4d3dd2de553451e4d9f6e2fafdf8243d19",
-      "uncompressedBytes": 2599387,
-      "compressedBytes": 119859,
+      "sha256": "ffb7a91b391aad98bc8d1745de3e7035cf47c3fcee10f596735fe8cc6318f4d6",
+      "uncompressedBytes": 2209268,
+      "compressedBytes": 111441,
       "counts": {
         "users": 7,
-        "students": 362,
-        "teachers": 58,
-        "invoices": 409,
-        "examResults": 2996,
+        "students": 368,
+        "teachers": 59,
+        "invoices": 315,
+        "examResults": 2274,
         "timetable": 360,
-        "payrollEntries": 152
+        "payrollEntries": 156
       }
     },
     {
@@ -164,17 +164,17 @@
       "slug": "rift-valley-senior",
       "status": "Active",
       "file": "tenants/tenant-rift-senior.json.gz",
-      "sha256": "bbce5bda385896deb3f70b2c2e019fb6f10a85e0a5e5bdb77ca5e491413d157c",
-      "uncompressedBytes": 7858110,
-      "compressedBytes": 302453,
+      "sha256": "ded1c2e34641c65000155ad16a7af145914cd1359faa797fa51f1c942a469297",
+      "uncompressedBytes": 6662623,
+      "compressedBytes": 284306,
       "counts": {
         "users": 7,
-        "students": 1282,
-        "teachers": 168,
-        "invoices": 1474,
-        "examResults": 10682,
+        "students": 1303,
+        "teachers": 172,
+        "invoices": 1180,
+        "examResults": 8551,
         "timetable": 720,
-        "payrollEntries": 420
+        "payrollEntries": 432
       }
     },
     {
@@ -183,17 +183,17 @@
       "slug": "machakos-hills",
       "status": "Active",
       "file": "tenants/tenant-machakos-hills.json.gz",
-      "sha256": "17e6f776626d28e82394abcbc057bf663f4a58c08b61a40787d2aff5250d17ff",
-      "uncompressedBytes": 2511625,
-      "compressedBytes": 120211,
+      "sha256": "c16cae17f8f8d3849af7432f257a1a8e7798e770fb1fa98ca31d84e54309171b",
+      "uncompressedBytes": 2859973,
+      "compressedBytes": 132792,
       "counts": {
         "users": 7,
-        "students": 341,
-        "teachers": 54,
-        "invoices": 390,
-        "examResults": 2812,
+        "students": 346,
+        "teachers": 55,
+        "invoices": 459,
+        "examResults": 3338,
         "timetable": 381,
-        "payrollEntries": 144
+        "payrollEntries": 148
       }
     },
     {
@@ -202,17 +202,17 @@
       "slug": "thika-plains",
       "status": "Active",
       "file": "tenants/tenant-thika-plains.json.gz",
-      "sha256": "fc6a8aea1ce8cceb9836590a9136ff158bf0fea637c2f94148c0a806e7430d3d",
-      "uncompressedBytes": 3759772,
-      "compressedBytes": 166654,
+      "sha256": "c226c25eb285e90b57ed4f997ced1bf96ef5de401d4f735401c63f5fe00c81e9",
+      "uncompressedBytes": 4316288,
+      "compressedBytes": 190745,
       "counts": {
         "users": 7,
-        "students": 541,
-        "teachers": 82,
-        "invoices": 624,
-        "examResults": 4576,
+        "students": 550,
+        "teachers": 84,
+        "invoices": 752,
+        "examResults": 5442,
         "timetable": 762,
-        "payrollEntries": 214
+        "payrollEntries": 220
       }
     },
     {
@@ -221,17 +221,17 @@
       "slug": "kisii-emerald",
       "status": "Active",
       "file": "tenants/tenant-kisii-meadows.json.gz",
-      "sha256": "1e5853a68365549876d909d35cc91fd0cd5fec1bf86b1706fa27577125f072c3",
-      "uncompressedBytes": 7612362,
-      "compressedBytes": 308362,
+      "sha256": "8bd3770e74fefbd6500e3a9d9e34e8ffa5b2f1b061f75feb51c7430d87f56ba8",
+      "uncompressedBytes": 8814735,
+      "compressedBytes": 361854,
       "counts": {
         "users": 7,
-        "students": 1219,
-        "teachers": 163,
-        "invoices": 1420,
-        "examResults": 10289,
+        "students": 1239,
+        "teachers": 167,
+        "invoices": 1684,
+        "examResults": 12202,
         "timetable": 1143,
-        "payrollEntries": 386
+        "payrollEntries": 398
       }
     }
   ]
