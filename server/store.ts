@@ -805,8 +805,13 @@ export class TenantStore {
         }
       }
 
-      // Snapshot hydration from bundled seed-snapshots/ is strictly restricted to NODE_ENV=development.
-      if (process.env.NODE_ENV === 'development') {
+      // Snapshot hydration from bundled seed-snapshots/ runs in development, or in production
+      // only when RESTORE_SEED_SNAPSHOT=true AND no database file exists yet (one-time restore;
+      // remove the variable afterwards).
+      if (
+        process.env.NODE_ENV === 'development' ||
+        (process.env.NODE_ENV === 'production' && process.env.RESTORE_SEED_SNAPSHOT === 'true')
+      ) {
         const snapshotDir = resolveSnapshotDir();
         if (snapshotDir) {
           const loadedSnapshot = readSnapshotsFromDirectory(snapshotDir);
