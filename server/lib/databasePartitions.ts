@@ -595,7 +595,7 @@ export function writeSnapshotsToDirectory(state: DatabaseState, targetDir: strin
 export function readSnapshotsFromDirectory(
   snapshotDir: string
 ): { state: DatabaseState; manifest: SnapshotManifest } | null {
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' && process.env.RESTORE_SEED_SNAPSHOT !== 'true') {
     throw new Error(
       'Refusing to load seed snapshots when NODE_ENV=production. Production must use persisted KV/database storage.'
     );
