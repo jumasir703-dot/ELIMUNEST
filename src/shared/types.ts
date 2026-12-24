@@ -1113,6 +1113,12 @@ export interface Tenant {
   };
   /** Optional per-tenant toggle allowing read-only Student portal logins. */
   studentPortalEnabled?: boolean;
+  /** Optional per-tenant add-on flag enabling accrual Financial Statements inside Finance & Accounting. */
+  accrualStatementsEnabled?: boolean;
+  /** ISO timestamp of the last per-tenant Financial Statements backup export. */
+  fsLastBackupAt?: string;
+  /** Threshold in days before the "Backup overdue" chip is displayed (default 14). */
+  fsBackupOverdueDays?: number;
   /** Tenant-defined custom roles mapped onto foundational capability tiers. */
   customRoles?: CustomRoleDefinition[];
   /** Per-tenant module permission template overrides for built-in roles. */
@@ -3202,10 +3208,224 @@ export interface TenantWorkspaceData {
   approvalRecords: ApprovalSignOffRecord[];
   financeAuditLogs?: FinanceAuditEntry[];
   statutoryRateSchedules?: PayrollStatutoryRateSchedule[];
+  fsFinancialYears?: FsFinancialYear[];
+  fsFundAccounts?: FsFundAccount[];
+  fsTrialBalanceLines?: FsTrialBalanceLine[];
+  fsDepreciationItems?: FsDepreciationItem[];
+  fsFeeArrears?: FsFeeArrearsItem[];
+  fsOtherPayables?: FsOtherPayableItem[];
+  fsAccruals?: FsAccrualItem[];
+  fsInventoryItems?: FsInventoryItem[];
+  fsNotes?: FsNoteItem[];
+  fsApprovals?: FsApprovalRecord[];
   announcements: Announcement[];
   messages: DirectMessage[];
   whatsappDispatches: WhatsAppDispatchRecord[];
   notifications: NotificationItem[];
+}
+
+/* ============================================================================
+ * ACCRUAL FINANCIAL STATEMENTS (Finance & Accounting Add-On)
+ * All monetary amounts are stored strictly as integers in minor units (cents).
+ * ============================================================================ */
+
+export const FS_ACCOUNT_CATEGORIES = [
+  'revenue',
+  'gain',
+  'expense',
+  'depreciation_expense',
+  'cash',
+  'receivable',
+  'inventory',
+  'ppe_cost',
+  'accumulated_depreciation',
+  'other_asset',
+  'payable',
+  'accrual',
+  'borrowing',
+  'opening_net_assets',
+  'reserve_adjustment',
+] as const;
+
+export type FsAccountCategory = (typeof FS_ACCOUNT_CATEGORIES)[number];
+
+export type FsFinancialYearStatus = 'open' | 'closed';
+
+export interface FsOpeningBalances {
+  cash: number;
+  receivables: number;
+  inventory: number;
+  ppeCost: number;
+  accumulatedDepreciation: number;
+  otherAssets: number;
+  payables: number;
+  accruals: number;
+  borrowings: number;
+  netAssets: number;
+}
+
+export interface FsFinancialYear {
+  id: string;
+  tenantId: string;
+  label: string; // e.g. "2025/26"
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  status: FsFinancialYearStatus;
+  comparativeYearLabel?: string;
+  openingBalances: FsOpeningBalances;
+  preparedBy?: string;
+  signedByPrincipal?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FsFundAccount {
+  id: string;
+  tenantId: string;
+  name: string;
+  code: string;
+  description?: string;
+  isDefault?: boolean;
+  sortOrder: number;
+  createdAt: string;
+}
+
+export interface FsTrialBalanceLine {
+  id: string;
+  tenantId: string;
+  financialYearId: string;
+  fundAccountId: string;
+  accountCode: string;
+  description: string;
+  noteRef: string;
+  category: FsAccountCategory;
+  originalBudget: number; // minor units
+  debit: number; // minor units
+  credit: number; // minor units
+  capitationPct: number; // 0..100 integer or whole %
+  commitment: number; // minor units
+  comparativeAmount: number; // minor units
+  importKey?: string;
+  updatedAt: string;
+}
+
+export interface FsDepreciationItem {
+  id: string;
+  tenantId: string;
+  financialYearId: string;
+  assetName: string;
+  category: string;
+  cost: number; // minor units
+  ratePct: number; // annual rate %
+  accumulated: number; // opening accumulated depreciation in minor units
+  charge: number; // current year depreciation charge in minor units
+  notes?: string;
+  updatedAt: string;
+}
+
+export type FsFeeArrearsBucket = '0-30' | '31-60' | '61-90' | '90+';
+
+export interface FsFeeArrearsItem {
+  id: string;
+  tenantId: string;
+  financialYearId: string;
+  /** Reference-only link to invoice (no copied student PII). */
+  invoiceId?: string;
+  /** Reference-only link to student ID (no name/phone/email copied). */
+  studentId?: string;
+  referenceLabel: string; // e.g. invoice number or anonymized ref
+  classLabel: string; // e.g. "Grade 10" or "Form 3"
+  amount: number; // minor units
+  dueDate: string; // YYYY-MM-DD
+  source: 'manual' | 'fees_sync';
+  updatedAt: string;
+}
+
+export interface FsOtherPayableItem {
+  id: string;
+  tenantId: string;
+  financialYearId: string;
+  creditor: string;
+  description: string;
+  amount: number; // minor units
+  dueDate?: string;
+  reference?: string;
+  updatedAt: string;
+}
+
+export interface FsAccrualItem {
+  id: string;
+  tenantId: string;
+  financialYearId: string;
+  description: string;
+  category: string;
+  amount: number; // minor units
+  periodEnd: string; // YYYY-MM-DD
+  reference?: string;
+  updatedAt: string;
+}
+
+export interface FsInventoryItem {
+  id: string;
+  tenantId: string;
+  financialYearId: string;
+  itemName: string;
+  category: string;
+  unit: string;
+  qtyOnHand: number; // integer count
+  unitCost: number; // minor units
+  updatedAt: string;
+}
+
+export type FsNoteSource =
+  | 'manual'
+  | 'trial_balance'
+  | 'depreciation_tracker'
+  | 'fee_arrears_tracker'
+  | 'other_payables_tracker'
+  | 'accruals_tracker'
+  | 'inventory_tracker';
+
+export interface FsNoteItem {
+  id: string;
+  tenantId: string;
+  financialYearId: string;
+  noteNumber: string; // e.g. "1", "2", "14"
+  title: string;
+  description?: string;
+  source: FsNoteSource;
+  manualAmount: number; // minor units (used when source === 'manual')
+  comparativeAmount: number; // minor units
+  updatedAt: string;
+}
+
+export type FsApprovalStatus = 'Draft' | 'Prepared' | 'Approved' | 'Reopened';
+
+export interface FsApprovalRecord {
+  id: string;
+  tenantId: string;
+  financialYearId: string;
+  status: FsApprovalStatus;
+  locked: boolean;
+  preparedBy?: string;
+  preparedByUserId?: string;
+  preparedAt?: string;
+  approvedBy?: string;
+  approvedByUserId?: string;
+  approvedAt?: string;
+  approvalRemarks?: string;
+  reopenedBy?: string;
+  reopenedByUserId?: string;
+  reopenedAt?: string;
+  reopenReason?: string;
+  checksSnapshot?: {
+    allPassed: boolean;
+    surplusCheckDiff: number;
+    positionCheckDiff: number;
+    cashCheckDiff: number;
+    netAssetsCheckDiff: number;
+  };
+  updatedAt: string;
 }
 
 export interface WsServerEvent {

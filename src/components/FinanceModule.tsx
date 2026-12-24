@@ -46,6 +46,7 @@ import {
 } from '../shared/types';
 import { FeesModule } from './FeesModule';
 import { FinancialBooksPanel } from './FinancialBooksPanel';
+import { FinancialStatementsPanel } from './financialStatements/FinancialStatementsPanel';
 import {
   BudgetTrackingPanel,
   EtimsVerificationPanel,
@@ -70,6 +71,7 @@ type FinanceSubModule =
   | 'payroll'
   | 'budgets'
   | 'books'
+  | 'statements'
   | 'audit';
 
 interface StagedAttachment {
@@ -183,6 +185,12 @@ export function FinanceModule({
     currentRole === 'Super Admin' ||
     currentRole === 'Developer' ||
     currentRole === 'Group Director';
+  const canViewStatements =
+    Boolean(tenant.accrualStatementsEnabled) &&
+    currentRole !== 'Parent' &&
+    currentRole !== 'Student' &&
+    currentRole !== 'Teacher' &&
+    currentRole !== 'Registrar';
 
   const activeExpenses = useMemo(
     () => expenses.filter((e) => !e.voided),
@@ -199,10 +207,12 @@ export function FinanceModule({
       'payroll',
       'budgets',
       'books',
+      'statements',
       'audit',
     ];
     if (navigationTarget.subTab && validSubs.includes(navigationTarget.subTab as FinanceSubModule)) {
       if (navigationTarget.subTab === 'audit' && !canViewAudit) return;
+      if (navigationTarget.subTab === 'statements' && !canViewStatements) return;
       setSubModule(navigationTarget.subTab as FinanceSubModule);
     }
     if (navigationTarget.subTab === 'expensing' && navigationTarget.searchQuery !== undefined) {
@@ -720,6 +730,20 @@ export function FinanceModule({
             <BookOpen className="h-3.5 w-3.5" />
             Financial Books
           </button>
+          {canViewStatements && (
+            <button
+              type="button"
+              onClick={() => setSubModule('statements')}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold whitespace-nowrap transition-colors ${
+                subModule === 'statements'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              Financial Statements
+            </button>
+          )}
           {canViewAudit && (
             <button
               type="button"
@@ -867,6 +891,15 @@ export function FinanceModule({
 
       {subModule === 'books' && (
         <FinancialBooksPanel workspace={workspace} onNotify={onNotify} />
+      )}
+
+      {subModule === 'statements' && canViewStatements && (
+        <FinancialStatementsPanel
+          workspace={workspace}
+          currentRole={currentRole}
+          readOnly={readOnly}
+          onNotify={onNotify}
+        />
       )}
 
       {subModule === 'audit' && canViewAudit && (

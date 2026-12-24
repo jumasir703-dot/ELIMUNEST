@@ -27,6 +27,16 @@ import {
   type FeeVoteline,
   type FeeWaiverRecord,
   type FinanceAuditEntry,
+  type FsAccrualItem,
+  type FsApprovalRecord,
+  type FsDepreciationItem,
+  type FsFeeArrearsItem,
+  type FsFinancialYear,
+  type FsFundAccount,
+  type FsInventoryItem,
+  type FsNoteItem,
+  type FsOtherPayableItem,
+  type FsTrialBalanceLine,
   type GroupAuditEntry,
   type IndependentVotelineItem,
   type LeaveOutChit,
@@ -330,6 +340,16 @@ export interface DatabaseState {
   budgets: BudgetAllocation[];
   approvalRecords: ApprovalSignOffRecord[];
   financeAuditLogs?: FinanceAuditEntry[];
+  fsFinancialYears?: FsFinancialYear[];
+  fsFundAccounts?: FsFundAccount[];
+  fsTrialBalanceLines?: FsTrialBalanceLine[];
+  fsDepreciationItems?: FsDepreciationItem[];
+  fsFeeArrears?: FsFeeArrearsItem[];
+  fsOtherPayables?: FsOtherPayableItem[];
+  fsAccruals?: FsAccrualItem[];
+  fsInventoryItems?: FsInventoryItem[];
+  fsNotes?: FsNoteItem[];
+  fsApprovals?: FsApprovalRecord[];
   statutoryRateSchedules?: PayrollStatutoryRateSchedule[];
   receiptCounters?: Record<string, number>;
   studentCounters?: Record<string, number>;
@@ -911,6 +931,16 @@ export function createEmptyDatabase(): DatabaseState {
     budgets: [],
     approvalRecords: [],
     financeAuditLogs: [],
+    fsFinancialYears: [],
+    fsFundAccounts: [],
+    fsTrialBalanceLines: [],
+    fsDepreciationItems: [],
+    fsFeeArrears: [],
+    fsOtherPayables: [],
+    fsAccruals: [],
+    fsInventoryItems: [],
+    fsNotes: [],
+    fsApprovals: [],
     statutoryRateSchedules: DEFAULT_STATUTORY_RATE_SCHEDULES.map((s) => ({
       ...s,
       payeBands: s.payeBands.map((b) => ({ ...b })),
@@ -2850,6 +2880,16 @@ export async function createSeedDatabase(options?: {
     budgets,
     approvalRecords,
     financeAuditLogs: [],
+    fsFinancialYears: [],
+    fsFundAccounts: [],
+    fsTrialBalanceLines: [],
+    fsDepreciationItems: [],
+    fsFeeArrears: [],
+    fsOtherPayables: [],
+    fsAccruals: [],
+    fsInventoryItems: [],
+    fsNotes: [],
+    fsApprovals: [],
     statutoryRateSchedules: DEFAULT_STATUTORY_RATE_SCHEDULES.map((s) => ({
       ...s,
       payeBands: s.payeBands.map((b) => ({ ...b })),

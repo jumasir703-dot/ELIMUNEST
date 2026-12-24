@@ -9,6 +9,8 @@ import {
   summarizeIndependentVotelinesForStructure,
 } from './feesHelpers';
 import type { FinancialBooksReport } from './accounting';
+import { formatMinorUnits, type FsEngineReport } from './financialStatements';
+import type { FsApprovalRecord } from '../shared/types';
 import {
   DEFAULT_DAY_CLOSING_NOTE,
   DEFAULT_DAY_OPENING_NOTE,
@@ -435,6 +437,91 @@ class BrandedPdfCanvas {
       );
     }
     this.doc.save(fileName);
+  }
+
+  stampDraftWatermark(label = 'DRAFT') {
+    const totalPages = this.doc.getNumberOfPages();
+    for (let i = 1; i <= totalPages; i += 1) {
+      this.doc.setPage(i);
+      const docAny = this.doc as unknown as {
+        saveGraphicsState?: () => void;
+        restoreGraphicsState?: () => void;
+        setGState?: (g: unknown) => void;
+        GState?: new (opts: { opacity: number }) => unknown;
+      };
+      if (docAny.saveGraphicsState && docAny.setGState && docAny.GState) {
+        docAny.saveGraphicsState();
+        docAny.setGState(new docAny.GState({ opacity: 0.14 }));
+      }
+      this.doc.setTextColor(190, 18, 60);
+      this.doc.setFont('helvetica', 'bold');
+      this.doc.setFontSize(64);
+      this.doc.text(pdfText(label), this.pageWidth / 2, this.pageHeight / 2, {
+        align: 'center',
+        angle: 42,
+      });
+      if (docAny.restoreGraphicsState) {
+        docAny.restoreGraphicsState();
+      }
+    }
+  }
+
+  drawOfficialSignOff(options: {
+    preparedBy?: string;
+    approvedBy?: string;
+    asAtDate: string;
+    isApproved?: boolean;
+  }) {
+    this.ensureSpace(120);
+    const boxY = this.y + 8;
+    const colW = (this.contentWidth - 24) / 3;
+
+    // Left: Prepared by (Bursar / Accounts Clerk)
+    this.doc.setFont('helvetica', 'bold');
+    this.doc.setFontSize(8);
+    this.doc.setTextColor(71, 85, 105);
+    this.doc.text('PREPARED BY (BURSAR / ACC. CLERK)', this.margin, boxY);
+    this.doc.setDrawColor(148, 163, 184);
+    this.doc.line(this.margin, boxY + 34, this.margin + colW, boxY + 34);
+    this.doc.setFont('helvetica', 'normal');
+    this.doc.setFontSize(8);
+    this.doc.setTextColor(15, 23, 42);
+    this.doc.text(pdfText(options.preparedBy || '____________________________'), this.margin, boxY + 46);
+    this.doc.setTextColor(100, 116, 139);
+    this.doc.text(pdfText(`Date: ${options.asAtDate}`), this.margin, boxY + 58);
+
+    // Middle: Signed by (Principal / BOM)
+    const midX = this.margin + colW + 12;
+    this.doc.setFont('helvetica', 'bold');
+    this.doc.setFontSize(8);
+    this.doc.setTextColor(71, 85, 105);
+    this.doc.text('SIGNED BY (PRINCIPAL / APPROVER)', midX, boxY);
+    this.doc.line(midX, boxY + 34, midX + colW, boxY + 34);
+    this.doc.setFont('helvetica', 'normal');
+    this.doc.setTextColor(15, 23, 42);
+    this.doc.text(pdfText(options.approvedBy || '____________________________'), midX, boxY + 46);
+    this.doc.setTextColor(100, 116, 139);
+    this.doc.text(
+      pdfText(options.isApproved ? `Approved as at ${options.asAtDate}` : 'Signature & Date'),
+      midX,
+      boxY + 58
+    );
+
+    // Right: Official school stamp box
+    const stampX = this.margin + (colW + 12) * 2;
+    this.doc.setDrawColor(148, 163, 184);
+    this.doc.setLineDashPattern([3, 3], 0);
+    this.doc.roundedRect(stampX, boxY - 4, colW, 72, 4, 4, 'S');
+    this.doc.setLineDashPattern([], 0);
+    this.doc.setFont('helvetica', 'bold');
+    this.doc.setFontSize(7.5);
+    this.doc.setTextColor(100, 116, 139);
+    this.doc.text('OFFICIAL SCHOOL STAMP', stampX + colW / 2, boxY + 32, { align: 'center' });
+    this.doc.setFont('helvetica', 'normal');
+    this.doc.setFontSize(6.5);
+    this.doc.text('For Ministry Submission', stampX + colW / 2, boxY + 44, { align: 'center' });
+
+    this.y = boxY + 84;
   }
 }
 
@@ -2168,4 +2255,256 @@ export async function downloadTimetablePdf(input: TimetablePdfInput): Promise<st
   pdf.saveWithFooters(fileName, `${tenant.name} | ${scopeTitle} | ${tenant.currentTerm}`);
   return fileName;
 }
+
+export type AccrualStatementPdfScope =
+  | 'all'
+  | 'performance'
+  | 'position'
+  | 'changes'
+  | 'cash-flow'
+  | 'budget'
+  | 'notes';
+
+export async function downloadAccrualStatementsPdf(
+  tenant: Partial<Tenant> | null | undefined,
+  report: FsEngineReport,
+  scope: AccrualStatementPdfScope = 'all',
+  options?: {
+    isDraft?: boolean;
+    approval?: FsApprovalRecord | null;
+  }
+): Promise<string> {
+  const isDraft = Boolean(options?.isDraft || !report.allChecksPassed);
+  const approval = options?.approval ?? null;
+  const currency = report.currency || tenant?.currency || 'KES';
+  const fmt = (minor: number) => formatMinorUnits(minor, currency);
+  const pdf = new BrandedPdfCanvas(tenant, 'portrait');
+
+  const scopeLabels: Record<AccrualStatementPdfScope, string> = {
+    all: 'Annual Financial Statements Pack',
+    performance: 'Statement of Financial Performance',
+    position: 'Statement of Financial Position',
+    changes: 'Statement of Changes in Net Assets',
+    'cash-flow': 'Statement of Cash Flows (Indirect Method)',
+    budget: 'Statement of Comparison of Budget and Actual',
+    notes: 'Notes to the Financial Statements & Trackers',
+  };
+
+  await pdf.drawHeader(
+    tenant,
+    scopeLabels[scope],
+    `Financial Year ${report.financialYear.label} | As at ${report.asAtDate} | Currency: ${currency}${isDraft ? ' | DRAFT (Pending Tie-Out / Sign-off)' : ''}`,
+    [
+      { label: 'FY', value: report.financialYear.label },
+      { label: 'As at', value: report.asAtDate },
+      { label: 'Status', value: isDraft ? 'DRAFT' : approval?.status === 'Approved' ? 'FINAL / APPROVED' : 'BALANCED' },
+    ]
+  );
+
+  pdf.drawKpiGrid([
+    { label: 'Net Surplus', value: fmt(report.performance.netSurplus), accent: report.performance.netSurplus >= 0 ? 'emerald' : 'rose' },
+    { label: 'Net Assets', value: fmt(report.position.netAssets), accent: 'blue' },
+    { label: 'Closing Cash', value: fmt(report.cashFlow.closingCash), accent: 'emerald' },
+    { label: 'Budget Util.', value: `${report.budgetVsActual.overallUtilizationPct.toFixed(1)}%`, note: `${report.checks.filter((c) => c.passed).length}/4 checks passed` },
+  ]);
+
+  const include = (key: AccrualStatementPdfScope) => scope === 'all' || scope === key;
+
+  if (include('performance')) {
+    pdf.drawSectionTitle('Statement of Financial Performance', `FY ${report.financialYear.label}`);
+    const perfRows: Array<{ cells: Array<string | number>; style?: PdfTableRowStyle }> = [
+      { cells: ['REVENUE', '', '', ''], style: { bold: true, fillRgb: [241, 245, 249] } },
+      ...report.performance.revenueLines.map((l) => ({
+        cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)],
+      })),
+      {
+        cells: ['Total Revenue', '', fmt(report.performance.totalRevenue), fmt(report.performance.comparativeTotalRevenue)],
+        style: { bold: true, fillRgb: [248, 250, 252] },
+      },
+      ...(report.performance.gainLines.length > 0
+        ? [
+            { cells: ['GAINS', '', '', ''], style: { bold: true, fillRgb: [241, 245, 249] as [number, number, number] } },
+            ...report.performance.gainLines.map((l) => ({
+              cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)],
+            })),
+          ]
+        : []),
+      { cells: ['EXPENSES', '', '', ''], style: { bold: true, fillRgb: [241, 245, 249] } },
+      ...report.performance.expenseLines.map((l) => ({
+        cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)],
+      })),
+      ...report.performance.depreciationLines.map((l) => ({
+        cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)],
+      })),
+      {
+        cells: ['Total Expenses', '', fmt(report.performance.totalExpenses), fmt(report.performance.comparativeTotalExpenses)],
+        style: { bold: true, fillRgb: [248, 250, 252] },
+      },
+      {
+        cells: ['Net Surplus / (Deficit) for the Year', '', fmt(report.performance.netSurplus), fmt(report.performance.comparativeNetSurplus)],
+        style: { bold: true, fillRgb: [236, 253, 245], textRgb: [21, 128, 61] },
+      },
+    ];
+    pdf.drawTable(
+      [
+        { header: 'Description', width: 250 },
+        { header: 'Note', width: 55, align: 'center' },
+        { header: `Current (${currency})`, width: 110, align: 'right' },
+        { header: `Comparative (${currency})`, width: 110, align: 'right' },
+      ],
+      perfRows
+    );
+  }
+
+  if (include('position')) {
+    pdf.drawSectionTitle('Statement of Financial Position', `As at ${report.asAtDate}`);
+    const posRows: Array<{ cells: Array<string | number>; style?: PdfTableRowStyle }> = [
+      { cells: ['CURRENT ASSETS', '', '', ''], style: { bold: true, fillRgb: [241, 245, 249] } },
+      ...report.position.cashLines.map((l) => ({ cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)] })),
+      ...report.position.receivableLines.map((l) => ({ cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)] })),
+      ...report.position.inventoryLines.map((l) => ({ cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)] })),
+      ...report.position.otherAssetLines.map((l) => ({ cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)] })),
+      { cells: ['Total Current Assets', '', fmt(report.position.totalCurrentAssets), ''], style: { bold: true, fillRgb: [248, 250, 252] } },
+      { cells: ['NON-CURRENT ASSETS', '', '', ''], style: { bold: true, fillRgb: [241, 245, 249] } },
+      { cells: ['Property, Plant & Equipment (Cost)', '', fmt(report.position.ppeCost), ''] },
+      { cells: ['Less: Accumulated Depreciation', '', fmt(-report.position.accumulatedDepreciation), ''] },
+      { cells: ['Net Property, Plant & Equipment', '', fmt(report.position.netPpe), ''], style: { bold: true } },
+      { cells: ['TOTAL ASSETS', '', fmt(report.position.totalAssets), fmt(report.position.comparativeTotalAssets)], style: { bold: true, fillRgb: [239, 246, 255], textRgb: [29, 78, 216] } },
+      { cells: ['LIABILITIES', '', '', ''], style: { bold: true, fillRgb: [241, 245, 249] } },
+      ...report.position.payableLines.map((l) => ({ cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)] })),
+      ...report.position.accrualLines.map((l) => ({ cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)] })),
+      ...report.position.borrowingLines.map((l) => ({ cells: [l.label, l.noteRef || '-', fmt(l.currentAmount), fmt(l.comparativeAmount)] })),
+      { cells: ['Total Liabilities', '', fmt(report.position.totalLiabilities), fmt(report.position.comparativeTotalLiabilities)], style: { bold: true, fillRgb: [248, 250, 252] } },
+      { cells: ['Net Assets / Equity', '', fmt(report.position.netAssets), fmt(report.position.comparativeNetAssets)], style: { bold: true } },
+      { cells: ['TOTAL LIABILITIES & NET ASSETS', '', fmt(report.position.totalLiabilitiesAndNetAssets), fmt(report.position.comparativeTotalAssets)], style: { bold: true, fillRgb: [236, 253, 245], textRgb: [21, 128, 61] } },
+    ];
+    pdf.drawTable(
+      [
+        { header: 'Description', width: 250 },
+        { header: 'Note', width: 55, align: 'center' },
+        { header: `Current (${currency})`, width: 110, align: 'right' },
+        { header: `Comparative (${currency})`, width: 110, align: 'right' },
+      ],
+      posRows
+    );
+  }
+
+  if (include('changes')) {
+    pdf.drawSectionTitle('Statement of Changes in Net Assets', `FY ${report.financialYear.label}`);
+    pdf.drawTable(
+      [
+        { header: 'Component', width: 300 },
+        { header: `Current (${currency})`, width: 110, align: 'right' },
+        { header: `Comparative (${currency})`, width: 110, align: 'right' },
+      ],
+      [
+        { cells: ['Opening Net Assets', fmt(report.changesInNetAssets.openingNetAssets), '-'] },
+        { cells: ['Net Surplus / (Deficit) for the Year', fmt(report.changesInNetAssets.netSurplus), fmt(report.performance.comparativeNetSurplus)] },
+        { cells: ['Reserve Adjustments', fmt(report.changesInNetAssets.reserveAdjustments), '-'] },
+        {
+          cells: ['Closing Net Assets', fmt(report.changesInNetAssets.closingNetAssets), fmt(report.changesInNetAssets.comparativeClosingNetAssets)],
+          style: { bold: true, fillRgb: [239, 246, 255], textRgb: [29, 78, 216] },
+        },
+      ]
+    );
+  }
+
+  if (include('cash-flow')) {
+    pdf.drawSectionTitle('Statement of Cash Flows (Indirect Method)', `FY ${report.financialYear.label}`);
+    pdf.drawTable(
+      [
+        { header: 'Cash Flow Line Item', width: 380 },
+        { header: `Amount (${currency})`, width: 140, align: 'right' },
+      ],
+      [
+        { cells: ['Net Surplus for the Year', fmt(report.cashFlow.netSurplus)], style: { bold: true } },
+        { cells: ['Add back: Non-cash Depreciation', fmt(report.cashFlow.nonCashDepreciation)] },
+        { cells: ['Change in Receivables', fmt(-report.cashFlow.deltaReceivables)] },
+        { cells: ['Change in Inventory', fmt(-report.cashFlow.deltaInventory)] },
+        { cells: ['Change in Other Assets', fmt(-report.cashFlow.deltaOtherAssets)] },
+        { cells: ['Change in Payables', fmt(report.cashFlow.deltaPayables)] },
+        { cells: ['Change in Accruals', fmt(report.cashFlow.deltaAccruals)] },
+        { cells: ['Net Cash from Operating Activities', fmt(report.cashFlow.operatingCashFlow)], style: { bold: true, fillRgb: [248, 250, 252] } },
+        { cells: ['Net Cash from Investing Activities (PPE Additions)', fmt(report.cashFlow.investingCashFlow)] },
+        { cells: ['Net Cash from Financing Activities (Borrowings & Reserves)', fmt(report.cashFlow.financingCashFlow)] },
+        { cells: ['Net Increase / (Decrease) in Cash', fmt(report.cashFlow.netChangeInCash)], style: { bold: true } },
+        { cells: ['Opening Cash & Bank', fmt(report.cashFlow.openingCash)] },
+        { cells: ['Closing Cash & Bank', fmt(report.cashFlow.closingCash)], style: { bold: true, fillRgb: [236, 253, 245], textRgb: [21, 128, 61] } },
+      ]
+    );
+  }
+
+  if (include('budget')) {
+    pdf.drawSectionTitle('Budget vs Actual Comparison by Fund', `FY ${report.financialYear.label}`);
+    pdf.drawTable(
+      [
+        { header: 'Fund Account', width: 165 },
+        { header: 'Budget', width: 88, align: 'right' },
+        { header: 'Actual', width: 88, align: 'right' },
+        { header: 'Commitments', width: 80, align: 'right' },
+        { header: 'Variance', width: 80, align: 'right' },
+        { header: 'Util %', width: 45, align: 'right' },
+      ],
+      [
+        ...report.budgetVsActual.rows.map((r) => ({
+          cells: [r.fundName, fmt(r.effectiveBudget), fmt(r.actualSpent), fmt(r.commitments), fmt(r.variance), `${r.utilizationPct.toFixed(1)}%`],
+        })),
+        {
+          cells: ['Total', fmt(report.budgetVsActual.totalBudget), fmt(report.budgetVsActual.totalActual), fmt(report.budgetVsActual.totalCommitments), fmt(report.budgetVsActual.totalVariance), `${report.budgetVsActual.overallUtilizationPct.toFixed(1)}%`],
+          style: { bold: true, fillRgb: [241, 245, 249] },
+        },
+      ]
+    );
+  }
+
+  if (include('notes')) {
+    pdf.drawSectionTitle('Notes to the Financial Statements', 'Auto-reconciled with Trackers');
+    pdf.drawTable(
+      [
+        { header: 'Note', width: 48, align: 'center' },
+        { header: 'Title', width: 200 },
+        { header: 'Source', width: 110 },
+        { header: `Current (${currency})`, width: 95, align: 'right' },
+        { header: `Comparative (${currency})`, width: 95, align: 'right' },
+      ],
+      report.computedNotes.map((n) => ({
+        cells: [n.noteNumber, n.title, n.source.replace(/_/g, ' '), fmt(n.computedAmount), fmt(n.comparativeAmount)],
+      })),
+      { emptyText: 'No notes recorded for this financial year.' }
+    );
+  }
+
+  pdf.drawSectionTitle('Tie-Out Verification Summary');
+  pdf.drawTable(
+    [
+      { header: 'Check', width: 170 },
+      { header: 'Formula', width: 210 },
+      { header: 'Diff', width: 80, align: 'right' },
+      { header: 'Status', width: 65, align: 'center' },
+    ],
+    report.checks.map((c) => ({
+      cells: [c.label, c.formula, fmt(c.difference), c.passed ? 'Balanced' : 'Variance'],
+      style: c.passed
+        ? { textRgb: [21, 128, 61] }
+        : { bold: true, fillRgb: [254, 242, 242], textRgb: [190, 18, 60] },
+    }))
+  );
+
+  pdf.drawOfficialSignOff({
+    preparedBy: approval?.preparedBy,
+    approvedBy: approval?.approvedBy,
+    asAtDate: report.asAtDate,
+    isApproved: approval?.status === 'Approved',
+  });
+
+  if (isDraft) {
+    pdf.stampDraftWatermark('DRAFT');
+  }
+
+  const slug = safeFileSlug(`${tenant?.slug || 'school'}-statements-${report.financialYear.label}-${scope}${isDraft ? '-draft' : ''}`);
+  const fileName = `${slug}.pdf`;
+  pdf.saveWithFooters(fileName, `${tenant?.name || 'School'} | FY ${report.financialYear.label} | As at ${report.asAtDate}${isDraft ? ' | DRAFT' : ''}`);
+  return fileName;
+}
+
 

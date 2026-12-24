@@ -21,6 +21,16 @@ import type {
   FeeStructure,
   FeeWaiverRecord,
   FinanceAuditEntry,
+  FsAccrualItem,
+  FsApprovalRecord,
+  FsDepreciationItem,
+  FsFeeArrearsItem,
+  FsFinancialYear,
+  FsFundAccount,
+  FsInventoryItem,
+  FsNoteItem,
+  FsOtherPayableItem,
+  FsTrialBalanceLine,
   GroupAuditEntry,
   IndependentVotelineItem,
   LearnerProgressiveEntry,
@@ -78,6 +88,16 @@ export interface TenantScopedCollections {
   budgets: BudgetAllocation[];
   approvalRecords: ApprovalSignOffRecord[];
   financeAuditLogs: FinanceAuditEntry[];
+  fsFinancialYears: FsFinancialYear[];
+  fsFundAccounts: FsFundAccount[];
+  fsTrialBalanceLines: FsTrialBalanceLine[];
+  fsDepreciationItems: FsDepreciationItem[];
+  fsFeeArrears: FsFeeArrearsItem[];
+  fsOtherPayables: FsOtherPayableItem[];
+  fsAccruals: FsAccrualItem[];
+  fsInventoryItems: FsInventoryItem[];
+  fsNotes: FsNoteItem[];
+  fsApprovals: FsApprovalRecord[];
   announcements: Announcement[];
   messages: DirectMessage[];
   whatsappDispatches: WhatsAppDispatchRecord[];
@@ -182,6 +202,16 @@ const TENANT_COLLECTION_KEYS: readonly (keyof TenantScopedCollections)[] = [
   'budgets',
   'approvalRecords',
   'financeAuditLogs',
+  'fsFinancialYears',
+  'fsFundAccounts',
+  'fsTrialBalanceLines',
+  'fsDepreciationItems',
+  'fsFeeArrears',
+  'fsOtherPayables',
+  'fsAccruals',
+  'fsInventoryItems',
+  'fsNotes',
+  'fsApprovals',
   'announcements',
   'messages',
   'whatsappDispatches',
@@ -223,6 +253,16 @@ function createEmptyCollections(): TenantScopedCollections {
     budgets: [],
     approvalRecords: [],
     financeAuditLogs: [],
+    fsFinancialYears: [],
+    fsFundAccounts: [],
+    fsTrialBalanceLines: [],
+    fsDepreciationItems: [],
+    fsFeeArrears: [],
+    fsOtherPayables: [],
+    fsAccruals: [],
+    fsInventoryItems: [],
+    fsNotes: [],
+    fsApprovals: [],
     announcements: [],
     messages: [],
     whatsappDispatches: [],
@@ -378,6 +418,16 @@ export function reassembleDatabaseState(
     budgets: [...(platform.budgets || [])],
     approvalRecords: [...(platform.approvalRecords || [])],
     financeAuditLogs: [...(platform.financeAuditLogs || [])],
+    fsFinancialYears: [...(platform.fsFinancialYears || [])],
+    fsFundAccounts: [...(platform.fsFundAccounts || [])],
+    fsTrialBalanceLines: [...(platform.fsTrialBalanceLines || [])],
+    fsDepreciationItems: [...(platform.fsDepreciationItems || [])],
+    fsFeeArrears: [...(platform.fsFeeArrears || [])],
+    fsOtherPayables: [...(platform.fsOtherPayables || [])],
+    fsAccruals: [...(platform.fsAccruals || [])],
+    fsInventoryItems: [...(platform.fsInventoryItems || [])],
+    fsNotes: [...(platform.fsNotes || [])],
+    fsApprovals: [...(platform.fsApprovals || [])],
     statutoryRateSchedules: [...(platform.statutoryRateSchedules || [])],
     receiptCounters: { ...(platform.receiptCounters || {}) },
     studentCounters: { ...(platform.studentCounters || {}) },

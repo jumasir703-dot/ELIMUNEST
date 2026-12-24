@@ -396,6 +396,9 @@ export function SettingsModule({
   const [reopenTermTarget, setReopenTermTarget] = useState<AcademicTerm | null>(null);
   const [reopenReason, setReopenReason] = useState('');
   const [togglingPortal, setTogglingPortal] = useState(false);
+  const [togglingStatements, setTogglingStatements] = useState(false);
+  const canToggleStatements =
+    !readOnly && (currentRole === 'Super Admin' || currentRole === 'Developer');
 
   useEffect(() => {
     if (!newTermForm.academicYearId && academicYears.length > 0) {
@@ -760,6 +763,31 @@ export function SettingsModule({
       onNotify(err instanceof Error ? err.message : 'Unable to update Student Portal setting.', 'error');
     } finally {
       setTogglingPortal(false);
+    }
+  }
+
+  async function handleToggleFinancialStatements() {
+    setTogglingStatements(true);
+    try {
+      const nextState = !tenant.accrualStatementsEnabled;
+      await saasApi.setTenantAccrualStatementsEnabled(
+        tenant.id,
+        nextState,
+        currentRole === 'Developer'
+      );
+      await onRefresh();
+      onNotify(
+        nextState
+          ? `Financial Statements add-on enabled for ${tenant.name}. Open Finance & Accounting to use it.`
+          : `Financial Statements add-on disabled for ${tenant.name}.`
+      );
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to update Financial Statements add-on.',
+        'error'
+      );
+    } finally {
+      setTogglingStatements(false);
     }
   }
 
@@ -2241,6 +2269,42 @@ export function SettingsModule({
             </ul>
           </div>
         </div>
+        {canToggleStatements && (
+          <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Financial Statements Add-On (Finance &amp; Accounting)
+            </h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              Enables accrual-based financial statements (Performance, Position, Changes in Net Assets, Cash Flows, Budget vs Actual, Trial Balance, Trackers &amp; Notes, and Ministry-ready PDF sign-off) inside Finance &amp; Accounting for {tenant.name}.
+            </p>
+            <div className="mt-4 flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50">
+              <div>
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Accrual Financial Statements
+                </p>
+                <p className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                  Status: {tenant.accrualStatementsEnabled ? 'Enabled' : 'Disabled'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={togglingStatements}
+                onClick={handleToggleFinancialStatements}
+                className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                  tenant.accrualStatementsEnabled
+                    ? 'border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300'
+                    : 'bg-blue-600 text-white hover:bg-blue-700'
+                }`}
+              >
+                {togglingStatements
+                  ? 'Updating...'
+                  : tenant.accrualStatementsEnabled
+                  ? 'Disable Add-On'
+                  : 'Enable Add-On'}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Reopen Closed Term Modal */}

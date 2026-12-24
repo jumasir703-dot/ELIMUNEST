@@ -128,6 +128,16 @@ import {
   type FeeWaiverMode,
   type FeeWaiverRecord,
   type FinanceAuditEntry,
+  type FsAccrualItem,
+  type FsApprovalRecord,
+  type FsDepreciationItem,
+  type FsFeeArrearsItem,
+  type FsFinancialYear,
+  type FsFundAccount,
+  type FsInventoryItem,
+  type FsNoteItem,
+  type FsOtherPayableItem,
+  type FsTrialBalanceLine,
   type GradeExamAnalyticsRow,
   type GroupAuditAction,
   type GroupAuditEntry,
@@ -239,6 +249,11 @@ import {
 import { upgradeExistingStRaphaelIfNeeded } from './seedStRaphael.ts';
 import { distributeStRaphaelIntoThreeTenantsIfNeeded } from './seedThreeTenants.ts';
 import { distributeIntoTwelveSchoolsIfNeeded } from './seedTwelveTenants.ts';
+import {
+  buildDefaultFundAccounts,
+  buildSampleFinancialStatementsBundle,
+} from './seedFinancialStatements.ts';
+import { buildFinancialStatementsReport } from '../src/lib/financialStatements.ts';
 import {
   ALL_DEVELOPER_PERMISSIONS,
   assertNonProductionSeeding,
@@ -818,25 +833,31 @@ export class TenantStore {
       // Snapshot hydration from bundled seed-snapshots/ runs in development, or in production
       // only when RESTORE_SEED_SNAPSHOT=true AND no database file exists yet (one-time restore;
       // remove the variable afterwards).
-      if (
-        process.env.NODE_ENV === 'development' ||
-        (process.env.NODE_ENV === 'production' && process.env.RESTORE_SEED_SNAPSHOT === 'true')
-      ) {
+      const isProdSnapshotRestore =
+        process.env.NODE_ENV === 'production' && process.env.RESTORE_SEED_SNAPSHOT === 'true';
+      if (process.env.NODE_ENV === 'development' || isProdSnapshotRestore) {
         const snapshotDir = resolveSnapshotDir();
         if (snapshotDir) {
           const loadedSnapshot = readSnapshotsFromDirectory(snapshotDir);
           if (loadedSnapshot && loadedSnapshot.state.tenants.length > 0) {
-            const { state: migrated, dirty } = this.migrateAndNormalizeState(loadedSnapshot.state, false);
-            if (dirty) {
-              this.writeDiskOnly(migrated);
+            const { state: migrated } = this.migrateAndNormalizeState(loadedSnapshot.state, false);
+            if (isProdSnapshotRestore) {
+              this.persist(migrated);
+              console.log(
+                `[elimuNest] One-time RESTORE_SEED_SNAPSHOT hydrated ${migrated.tenants.length} tenants from ${snapshotDir}. Remove RESTORE_SEED_SNAPSHOT now.`
+              );
             } else {
               this.writeDiskOnly(migrated);
+              console.log(
+                `[elimuNest] Hydrated ${migrated.tenants.length} development tenants from local snapshot (${snapshotDir}).`
+              );
             }
-            console.log(
-              `[elimuNest] Hydrated ${migrated.tenants.length} development tenants from local snapshot (${snapshotDir}).`
-            );
             return migrated;
           }
+        } else if (isProdSnapshotRestore) {
+          console.warn(
+            '[elimuNest] RESTORE_SEED_SNAPSHOT=true was set, but no seed-snapshots/ directory was found in this build (excluded in Docker/Vercel artifacts). Restore via Developer Console backup upload or use a deployment with seed-snapshots/.'
+          );
         }
       }
     } catch (err) {
@@ -1534,6 +1555,23 @@ export class TenantStore {
           if (!Array.isArray(parsed.financeAuditLogs)) {
             parsed.financeAuditLogs = [];
             dirty = true;
+          }
+          for (const fsKey of [
+            'fsFinancialYears',
+            'fsFundAccounts',
+            'fsTrialBalanceLines',
+            'fsDepreciationItems',
+            'fsFeeArrears',
+            'fsOtherPayables',
+            'fsAccruals',
+            'fsInventoryItems',
+            'fsNotes',
+            'fsApprovals',
+          ] as const) {
+            if (!Array.isArray(parsed[fsKey])) {
+              parsed[fsKey] = [];
+              dirty = true;
+            }
           }
           if (!Array.isArray(parsed.statutoryRateSchedules) || parsed.statutoryRateSchedules.length === 0) {
             parsed.statutoryRateSchedules = JSON.parse(
@@ -2665,6 +2703,16 @@ export class TenantStore {
       ['budgets', this.state.budgets || []],
       ['approvalRecords', this.state.approvalRecords || []],
       ['financeAuditLogs', this.state.financeAuditLogs || []],
+      ['fsFinancialYears', this.state.fsFinancialYears || []],
+      ['fsFundAccounts', this.state.fsFundAccounts || []],
+      ['fsTrialBalanceLines', this.state.fsTrialBalanceLines || []],
+      ['fsDepreciationItems', this.state.fsDepreciationItems || []],
+      ['fsFeeArrears', this.state.fsFeeArrears || []],
+      ['fsOtherPayables', this.state.fsOtherPayables || []],
+      ['fsAccruals', this.state.fsAccruals || []],
+      ['fsInventoryItems', this.state.fsInventoryItems || []],
+      ['fsNotes', this.state.fsNotes || []],
+      ['fsApprovals', this.state.fsApprovals || []],
       ['statutoryRateSchedules', this.state.statutoryRateSchedules || []],
       ['announcements', this.state.announcements],
       ['messages', this.state.messages],
@@ -3177,6 +3225,37 @@ export class TenantStore {
     const allBudgets = (this.state.budgets || []).filter((b) => b.tenantId === tenantId);
     const allApprovals = (this.state.approvalRecords || []).filter((a) => a.tenantId === tenantId && !a.voided);
     const allFinanceAudit = (this.state.financeAuditLogs || []).filter((f) => f.tenantId === tenantId).slice(0, 150);
+    const fsEnabled = Boolean(tenant.accrualStatementsEnabled);
+    const allFsFinancialYears = fsEnabled
+      ? (this.state.fsFinancialYears || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsFundAccounts = fsEnabled
+      ? (this.state.fsFundAccounts || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsTrialBalanceLines = fsEnabled
+      ? (this.state.fsTrialBalanceLines || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsDepreciationItems = fsEnabled
+      ? (this.state.fsDepreciationItems || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsFeeArrears = fsEnabled
+      ? (this.state.fsFeeArrears || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsOtherPayables = fsEnabled
+      ? (this.state.fsOtherPayables || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsAccruals = fsEnabled
+      ? (this.state.fsAccruals || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsInventoryItems = fsEnabled
+      ? (this.state.fsInventoryItems || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsNotes = fsEnabled
+      ? (this.state.fsNotes || []).filter((x) => x.tenantId === tenantId)
+      : [];
+    const allFsApprovals = fsEnabled
+      ? (this.state.fsApprovals || []).filter((x) => x.tenantId === tenantId)
+      : [];
     const statutoryRateSchedules = this.state.statutoryRateSchedules || DEFAULT_STATUTORY_RATE_SCHEDULES;
     const allAnnouncements = this.state.announcements.filter((a) => a.tenantId === tenantId);
     const allMessages = this.state.messages.filter((m) => m.tenantId === tenantId);
@@ -3297,6 +3376,16 @@ export class TenantStore {
         payrollEntries: [],
         budgets: [],
         approvalRecords: [],
+        fsFinancialYears: [],
+        fsFundAccounts: [],
+        fsTrialBalanceLines: [],
+        fsDepreciationItems: [],
+        fsFeeArrears: [],
+        fsOtherPayables: [],
+        fsAccruals: [],
+        fsInventoryItems: [],
+        fsNotes: [],
+        fsApprovals: [],
         announcements: allAnnouncements.filter(
           (a) => a.audience === 'All School' || a.audience === 'Students'
         ),
@@ -3392,6 +3481,16 @@ export class TenantStore {
         payrollEntries: [],
         budgets: [],
         approvalRecords: [],
+        fsFinancialYears: [],
+        fsFundAccounts: [],
+        fsTrialBalanceLines: [],
+        fsDepreciationItems: [],
+        fsFeeArrears: [],
+        fsOtherPayables: [],
+        fsAccruals: [],
+        fsInventoryItems: [],
+        fsNotes: [],
+        fsApprovals: [],
         announcements: allAnnouncements.filter(
           (a) => a.audience === 'All School' || a.audience === 'Parents & Guardians'
         ),
@@ -3507,6 +3606,16 @@ export class TenantStore {
         payrollEntries: [],
         budgets: [],
         approvalRecords: [],
+        fsFinancialYears: [],
+        fsFundAccounts: [],
+        fsTrialBalanceLines: [],
+        fsDepreciationItems: [],
+        fsFeeArrears: [],
+        fsOtherPayables: [],
+        fsAccruals: [],
+        fsInventoryItems: [],
+        fsNotes: [],
+        fsApprovals: [],
         ...(allowFinanceRead ? { statutoryRateSchedules } : {}),
         announcements: allAnnouncements,
         messages: allMessages,
@@ -3570,6 +3679,16 @@ export class TenantStore {
         payrollEntries: allowPayroll ? allPayroll : [],
         budgets: allBudgets,
         approvalRecords: allApprovals,
+        fsFinancialYears: allFsFinancialYears,
+        fsFundAccounts: allFsFundAccounts,
+        fsTrialBalanceLines: allFsTrialBalanceLines,
+        fsDepreciationItems: allFsDepreciationItems,
+        fsFeeArrears: allFsFeeArrears,
+        fsOtherPayables: allFsOtherPayables,
+        fsAccruals: allFsAccruals,
+        fsInventoryItems: allFsInventoryItems,
+        fsNotes: allFsNotes,
+        fsApprovals: allFsApprovals,
         ...(allowPayroll ? { statutoryRateSchedules } : {}),
         announcements: allAnnouncements,
         messages: allMessages,
@@ -3614,6 +3733,16 @@ export class TenantStore {
         payrollEntries: [],
         budgets: [],
         approvalRecords: [],
+        fsFinancialYears: [],
+        fsFundAccounts: [],
+        fsTrialBalanceLines: [],
+        fsDepreciationItems: [],
+        fsFeeArrears: [],
+        fsOtherPayables: [],
+        fsAccruals: [],
+        fsInventoryItems: [],
+        fsNotes: [],
+        fsApprovals: [],
         announcements: allAnnouncements,
         messages: allMessages,
         whatsappDispatches: [],
@@ -3659,6 +3788,16 @@ export class TenantStore {
       budgets: allBudgets,
       approvalRecords: allApprovals,
       financeAuditLogs: allFinanceAudit,
+      fsFinancialYears: allFsFinancialYears,
+      fsFundAccounts: allFsFundAccounts,
+      fsTrialBalanceLines: allFsTrialBalanceLines,
+      fsDepreciationItems: allFsDepreciationItems,
+      fsFeeArrears: allFsFeeArrears,
+      fsOtherPayables: allFsOtherPayables,
+      fsAccruals: allFsAccruals,
+      fsInventoryItems: allFsInventoryItems,
+      fsNotes: allFsNotes,
+      fsApprovals: allFsApprovals,
       statutoryRateSchedules,
       announcements: allAnnouncements,
       messages: allMessages,
@@ -4193,6 +4332,16 @@ export class TenantStore {
     this.state.financeAuditLogs = (this.state.financeAuditLogs || []).filter(
       (f) => f.tenantId !== tenantId
     );
+    this.state.fsFinancialYears = (this.state.fsFinancialYears || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsFundAccounts = (this.state.fsFundAccounts || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsTrialBalanceLines = (this.state.fsTrialBalanceLines || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsDepreciationItems = (this.state.fsDepreciationItems || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsFeeArrears = (this.state.fsFeeArrears || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsOtherPayables = (this.state.fsOtherPayables || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsAccruals = (this.state.fsAccruals || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsInventoryItems = (this.state.fsInventoryItems || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsNotes = (this.state.fsNotes || []).filter((x) => x.tenantId !== tenantId);
+    this.state.fsApprovals = (this.state.fsApprovals || []).filter((x) => x.tenantId !== tenantId);
     this.state.announcements = this.state.announcements.filter((a) => a.tenantId !== tenantId);
     this.state.messages = this.state.messages.filter((m) => m.tenantId !== tenantId);
     this.state.whatsappDispatches = (this.state.whatsappDispatches || []).filter(
@@ -19056,6 +19205,36 @@ export class TenantStore {
       budgets: allBudgets,
       approvalRecords: allApprovals,
       financeAuditLogs: allFinanceAudit,
+      fsFinancialYears: tenant.accrualStatementsEnabled
+        ? (this.state.fsFinancialYears || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsFundAccounts: tenant.accrualStatementsEnabled
+        ? (this.state.fsFundAccounts || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsTrialBalanceLines: tenant.accrualStatementsEnabled
+        ? (this.state.fsTrialBalanceLines || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsDepreciationItems: tenant.accrualStatementsEnabled
+        ? (this.state.fsDepreciationItems || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsFeeArrears: tenant.accrualStatementsEnabled
+        ? (this.state.fsFeeArrears || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsOtherPayables: tenant.accrualStatementsEnabled
+        ? (this.state.fsOtherPayables || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsAccruals: tenant.accrualStatementsEnabled
+        ? (this.state.fsAccruals || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsInventoryItems: tenant.accrualStatementsEnabled
+        ? (this.state.fsInventoryItems || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsNotes: tenant.accrualStatementsEnabled
+        ? (this.state.fsNotes || []).filter((x) => x.tenantId === tenantId)
+        : [],
+      fsApprovals: tenant.accrualStatementsEnabled
+        ? (this.state.fsApprovals || []).filter((x) => x.tenantId === tenantId)
+        : [],
       statutoryRateSchedules,
       announcements: allAnnouncements,
       messages: allMessages,
@@ -19065,6 +19244,1001 @@ export class TenantStore {
       lessonPlans: allLessonPlans,
       recordsOfWork: allRecordsOfWork,
       lessonNotes: allLessonNotes,
+    };
+  }
+
+  /* ============================================================================
+   * ACCRUAL FINANCIAL STATEMENTS (Finance & Accounting Add-On)
+   * Every mutation validates tenant scope, checks approval lock, records
+   * before/after in financeAuditLogs, and keeps money as integer minor units.
+   * ============================================================================ */
+
+  private ensureFsArrays() {
+    this.state.fsFinancialYears ??= [];
+    this.state.fsFundAccounts ??= [];
+    this.state.fsTrialBalanceLines ??= [];
+    this.state.fsDepreciationItems ??= [];
+    this.state.fsFeeArrears ??= [];
+    this.state.fsOtherPayables ??= [];
+    this.state.fsAccruals ??= [];
+    this.state.fsInventoryItems ??= [];
+    this.state.fsNotes ??= [];
+    this.state.fsApprovals ??= [];
+  }
+
+  private assertFsEnabled(tenantId: string): Tenant {
+    const tenant = this.requireTenant(tenantId);
+    if (!tenant.accrualStatementsEnabled) {
+      throw new ConflictError(
+        'Accrual Financial Statements add-on is not enabled for this school. Contact your platform administrator to enable it.',
+        403
+      );
+    }
+    return tenant;
+  }
+
+  private assertFsYearEditable(tenantId: string, financialYearId: string): FsFinancialYear {
+    this.ensureFsArrays();
+    const fy = this.state.fsFinancialYears!.find(
+      (y) => y.id === financialYearId && y.tenantId === tenantId
+    );
+    if (!fy) {
+      throw new ConflictError('Financial year not found for this school.', 404);
+    }
+    const approval = this.state.fsApprovals!.find(
+      (a) => a.financialYearId === financialYearId && a.tenantId === tenantId
+    );
+    if (fy.status === 'closed' || approval?.locked) {
+      throw new ConflictError(
+        `Financial year ${fy.label} is approved and locked. An Admin must reopen it with an audit reason before making edits.`,
+        409
+      );
+    }
+    return fy;
+  }
+
+  seedSampleFinancialStatementsForTenant(tenantId: string): void {
+    if (process.env.NODE_ENV === 'production') {
+      throw new ConflictError('Demo financial statements seeding is disabled in production.', 403);
+    }
+    this.ensureFsArrays();
+    const tenant = this.requireTenant(tenantId);
+    const hasExisting = this.state.fsFinancialYears!.some((y) => y.tenantId === tenantId);
+    if (hasExisting) {
+      tenant.accrualStatementsEnabled = true;
+      this.persist();
+      return;
+    }
+    const bundle = buildSampleFinancialStatementsBundle(tenantId);
+    this.state.fsFinancialYears!.push(...bundle.financialYears);
+    this.state.fsFundAccounts!.push(...bundle.fundAccounts);
+    this.state.fsTrialBalanceLines!.push(...bundle.trialBalanceLines);
+    this.state.fsDepreciationItems!.push(...bundle.depreciationItems);
+    this.state.fsFeeArrears!.push(...bundle.feeArrears);
+    this.state.fsOtherPayables!.push(...bundle.otherPayables);
+    this.state.fsAccruals!.push(...bundle.accruals);
+    this.state.fsInventoryItems!.push(...bundle.inventoryItems);
+    this.state.fsNotes!.push(...bundle.notes);
+    this.state.fsApprovals!.push(...bundle.approvals);
+    tenant.accrualStatementsEnabled = true;
+    this.persist();
+  }
+
+  setTenantAccrualStatementsEnabled(
+    tenantId: string,
+    enabled: boolean,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): Tenant {
+    this.ensureFsArrays();
+    const tenant = this.requireTenant(tenantId);
+    const prev = Boolean(tenant.accrualStatementsEnabled);
+    tenant.accrualStatementsEnabled = Boolean(enabled);
+    if (tenant.accrualStatementsEnabled) {
+      // Auto-seed the 4 standard fund accounts for the tenant if none exist yet
+      const hasFunds = this.state.fsFundAccounts!.some((f) => f.tenantId === tenantId);
+      if (!hasFunds) {
+        this.state.fsFundAccounts!.push(...buildDefaultFundAccounts(tenantId));
+      }
+    }
+    this.appendFinanceAudit(
+      tenantId,
+      actor,
+      enabled ? 'FS_ADDON_ENABLED' : 'FS_ADDON_DISABLED',
+      'Tenant',
+      tenantId,
+      { accrualStatementsEnabled: prev },
+      { accrualStatementsEnabled: tenant.accrualStatementsEnabled },
+      ip
+    );
+    this.persist();
+    this.syncTenant(tenantId, 'fs:addon-toggled');
+    return tenant;
+  }
+
+  updateFsSettings(
+    tenantId: string,
+    input: { fsBackupOverdueDays: number },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): Tenant {
+    const tenant = this.assertFsEnabled(tenantId);
+    const before = { fsBackupOverdueDays: tenant.fsBackupOverdueDays ?? 14 };
+    tenant.fsBackupOverdueDays = Math.max(1, Math.min(365, Math.trunc(input.fsBackupOverdueDays)));
+    this.appendFinanceAudit(
+      tenantId,
+      actor,
+      'FS_SETTINGS_UPDATED',
+      'Tenant',
+      tenantId,
+      before,
+      { fsBackupOverdueDays: tenant.fsBackupOverdueDays },
+      ip
+    );
+    this.persist();
+    this.syncTenant(tenantId, 'fs:settings-updated');
+    return tenant;
+  }
+
+  getFinancialStatementsBundle(tenantId: string) {
+    const tenant = this.assertFsEnabled(tenantId);
+    this.ensureFsArrays();
+    return {
+      currency: tenant.currency,
+      accrualStatementsEnabled: Boolean(tenant.accrualStatementsEnabled),
+      fsLastBackupAt: tenant.fsLastBackupAt,
+      fsBackupOverdueDays: tenant.fsBackupOverdueDays ?? 14,
+      financialYears: this.state.fsFinancialYears!.filter((x) => x.tenantId === tenantId),
+      fundAccounts: this.state
+        .fsFundAccounts!.filter((x) => x.tenantId === tenantId)
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name)),
+      trialBalanceLines: this.state.fsTrialBalanceLines!.filter((x) => x.tenantId === tenantId),
+      depreciationItems: this.state.fsDepreciationItems!.filter((x) => x.tenantId === tenantId),
+      feeArrears: this.state.fsFeeArrears!.filter((x) => x.tenantId === tenantId),
+      otherPayables: this.state.fsOtherPayables!.filter((x) => x.tenantId === tenantId),
+      accruals: this.state.fsAccruals!.filter((x) => x.tenantId === tenantId),
+      inventoryItems: this.state.fsInventoryItems!.filter((x) => x.tenantId === tenantId),
+      notes: this.state.fsNotes!.filter((x) => x.tenantId === tenantId),
+      approvals: this.state.fsApprovals!.filter((x) => x.tenantId === tenantId),
+      budgets: (this.state.budgets || []).filter((b) => b.tenantId === tenantId),
+    };
+  }
+
+  upsertFsFinancialYear(
+    tenantId: string,
+    input: {
+      id?: string;
+      label: string;
+      startDate: string;
+      endDate: string;
+      status?: 'open' | 'closed';
+      comparativeYearLabel?: string;
+      signedByPrincipal?: string;
+      openingBalances?: FsFinancialYear['openingBalances'];
+    },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): FsFinancialYear {
+    this.assertFsEnabled(tenantId);
+    this.ensureFsArrays();
+    const now = new Date().toISOString();
+    const defaultOb: FsFinancialYear['openingBalances'] = {
+      cash: 0,
+      receivables: 0,
+      inventory: 0,
+      ppeCost: 0,
+      accumulatedDepreciation: 0,
+      otherAssets: 0,
+      payables: 0,
+      accruals: 0,
+      borrowings: 0,
+      netAssets: 0,
+    };
+
+    if (input.id) {
+      const existing = this.state.fsFinancialYears!.find(
+        (y) => y.id === input.id && y.tenantId === tenantId
+      );
+      if (!existing) throw new ConflictError('Financial year not found.', 404);
+      const approval = this.state.fsApprovals!.find(
+        (a) => a.financialYearId === existing.id && a.tenantId === tenantId
+      );
+      if (approval?.locked) {
+        throw new ConflictError(`Financial year ${existing.label} is locked. Reopen as Admin first.`, 409);
+      }
+      const before = { ...existing };
+      existing.label = input.label.trim();
+      existing.startDate = input.startDate;
+      existing.endDate = input.endDate;
+      if (input.comparativeYearLabel !== undefined) {
+        existing.comparativeYearLabel = input.comparativeYearLabel.trim();
+      }
+      if (input.signedByPrincipal !== undefined) {
+        existing.signedByPrincipal = input.signedByPrincipal.trim();
+      }
+      if (input.openingBalances) {
+        existing.openingBalances = { ...defaultOb, ...input.openingBalances };
+      }
+      existing.updatedAt = now;
+      this.appendFinanceAudit(
+        tenantId,
+        actor,
+        'FS_FY_UPDATED',
+        'FsFinancialYear',
+        existing.id,
+        before,
+        existing,
+        ip
+      );
+      this.persist();
+      this.syncTenant(tenantId, 'fs:fy-updated');
+      return existing;
+    }
+
+    // Ensure default funds exist
+    if (!this.state.fsFundAccounts!.some((f) => f.tenantId === tenantId)) {
+      this.state.fsFundAccounts!.push(...buildDefaultFundAccounts(tenantId, now));
+    }
+
+    const record: FsFinancialYear = {
+      id: `fs-fy-${randomUUID().slice(0, 8)}`,
+      tenantId,
+      label: input.label.trim(),
+      startDate: input.startDate,
+      endDate: input.endDate,
+      status: 'open',
+      comparativeYearLabel: input.comparativeYearLabel?.trim() || undefined,
+      openingBalances: input.openingBalances ? { ...defaultOb, ...input.openingBalances } : defaultOb,
+      preparedBy: actor.fullName || actor.email,
+      signedByPrincipal: input.signedByPrincipal?.trim() || undefined,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.state.fsFinancialYears!.push(record);
+    this.state.fsApprovals!.push({
+      id: `fs-app-${randomUUID().slice(0, 8)}`,
+      tenantId,
+      financialYearId: record.id,
+      status: 'Draft',
+      locked: false,
+      updatedAt: now,
+    });
+    this.appendFinanceAudit(
+      tenantId,
+      actor,
+      'FS_FY_CREATED',
+      'FsFinancialYear',
+      record.id,
+      null,
+      record,
+      ip
+    );
+    this.persist();
+    this.syncTenant(tenantId, 'fs:fy-created');
+    return record;
+  }
+
+  upsertFsFundAccount(
+    tenantId: string,
+    input: { id?: string; name: string; code: string; description?: string; sortOrder?: number },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): FsFundAccount {
+    this.assertFsEnabled(tenantId);
+    this.ensureFsArrays();
+    const now = new Date().toISOString();
+    if (input.id) {
+      const existing = this.state.fsFundAccounts!.find(
+        (f) => f.id === input.id && f.tenantId === tenantId
+      );
+      if (!existing) throw new ConflictError('Fund account not found.', 404);
+      const before = { ...existing };
+      existing.name = input.name.trim();
+      existing.code = input.code.trim().toUpperCase();
+      existing.description = input.description?.trim();
+      if (input.sortOrder !== undefined) existing.sortOrder = input.sortOrder;
+      this.appendFinanceAudit(tenantId, actor, 'FS_FUND_UPDATED', 'FsFundAccount', existing.id, before, existing, ip);
+      this.persist();
+      this.syncTenant(tenantId, 'fs:fund-updated');
+      return existing;
+    }
+    const existingCount = this.state.fsFundAccounts!.filter((f) => f.tenantId === tenantId).length;
+    const record: FsFundAccount = {
+      id: `fs-fund-${randomUUID().slice(0, 8)}`,
+      tenantId,
+      name: input.name.trim(),
+      code: input.code.trim().toUpperCase(),
+      description: input.description?.trim(),
+      isDefault: false,
+      sortOrder: input.sortOrder ?? existingCount + 1,
+      createdAt: now,
+    };
+    this.state.fsFundAccounts!.push(record);
+    this.appendFinanceAudit(tenantId, actor, 'FS_FUND_CREATED', 'FsFundAccount', record.id, null, record, ip);
+    this.persist();
+    this.syncTenant(tenantId, 'fs:fund-created');
+    return record;
+  }
+
+  deleteFsFundAccount(
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): { deletedId: string } {
+    this.assertFsEnabled(tenantId);
+    this.ensureFsArrays();
+    const idx = this.state.fsFundAccounts!.findIndex((f) => f.id === id && f.tenantId === tenantId);
+    if (idx < 0) throw new ConflictError('Fund account not found.', 404);
+    const inUse = this.state.fsTrialBalanceLines!.some(
+      (l) => l.tenantId === tenantId && l.fundAccountId === id
+    );
+    if (inUse) {
+      throw new ConflictError('Cannot delete fund account while trial balance lines reference it.', 409);
+    }
+    const [removed] = this.state.fsFundAccounts!.splice(idx, 1);
+    this.appendFinanceAudit(tenantId, actor, 'FS_FUND_DELETED', 'FsFundAccount', id, removed, null, ip);
+    this.persist();
+    this.syncTenant(tenantId, 'fs:fund-deleted');
+    return { deletedId: id };
+  }
+
+  upsertFsTrialBalanceLine(
+    tenantId: string,
+    input: Omit<FsTrialBalanceLine, 'id' | 'tenantId' | 'updatedAt'> & { id?: string },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): FsTrialBalanceLine {
+    this.assertFsEnabled(tenantId);
+    this.assertFsYearEditable(tenantId, input.financialYearId);
+    const fund = this.state.fsFundAccounts!.find(
+      (f) => f.id === input.fundAccountId && f.tenantId === tenantId
+    );
+    if (!fund) throw new ConflictError('Fund account not found for this school.', 404);
+    const now = new Date().toISOString();
+
+    if (input.id) {
+      const existing = this.state.fsTrialBalanceLines!.find(
+        (l) => l.id === input.id && l.tenantId === tenantId
+      );
+      if (!existing) throw new ConflictError('Trial balance line not found.', 404);
+      const before = { ...existing };
+      existing.financialYearId = input.financialYearId;
+      existing.fundAccountId = input.fundAccountId;
+      existing.accountCode = input.accountCode.trim();
+      existing.description = input.description.trim();
+      existing.noteRef = input.noteRef.trim();
+      existing.category = input.category;
+      existing.originalBudget = Math.trunc(input.originalBudget);
+      existing.debit = Math.trunc(input.debit);
+      existing.credit = Math.trunc(input.credit);
+      existing.capitationPct = input.capitationPct;
+      existing.commitment = Math.trunc(input.commitment);
+      existing.comparativeAmount = Math.trunc(input.comparativeAmount);
+      existing.updatedAt = now;
+      this.appendFinanceAudit(tenantId, actor, 'FS_TB_UPDATED', 'FsTrialBalanceLine', existing.id, before, existing, ip);
+      this.persist();
+      this.syncTenant(tenantId, 'fs:tb-updated');
+      return existing;
+    }
+
+    const record: FsTrialBalanceLine = {
+      id: `fs-tb-${randomUUID().slice(0, 8)}`,
+      tenantId,
+      financialYearId: input.financialYearId,
+      fundAccountId: input.fundAccountId,
+      accountCode: input.accountCode.trim(),
+      description: input.description.trim(),
+      noteRef: input.noteRef.trim(),
+      category: input.category,
+      originalBudget: Math.trunc(input.originalBudget),
+      debit: Math.trunc(input.debit),
+      credit: Math.trunc(input.credit),
+      capitationPct: input.capitationPct,
+      commitment: Math.trunc(input.commitment),
+      comparativeAmount: Math.trunc(input.comparativeAmount),
+      importKey: input.importKey,
+      updatedAt: now,
+    };
+    this.state.fsTrialBalanceLines!.push(record);
+    this.appendFinanceAudit(tenantId, actor, 'FS_TB_CREATED', 'FsTrialBalanceLine', record.id, null, record, ip);
+    this.persist();
+    this.syncTenant(tenantId, 'fs:tb-created');
+    return record;
+  }
+
+  deleteFsTrialBalanceLine(
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): { deletedId: string } {
+    this.assertFsEnabled(tenantId);
+    this.ensureFsArrays();
+    const idx = this.state.fsTrialBalanceLines!.findIndex(
+      (l) => l.id === id && l.tenantId === tenantId
+    );
+    if (idx < 0) throw new ConflictError('Trial balance line not found.', 404);
+    const target = this.state.fsTrialBalanceLines![idx];
+    this.assertFsYearEditable(tenantId, target.financialYearId);
+    this.state.fsTrialBalanceLines!.splice(idx, 1);
+    this.appendFinanceAudit(tenantId, actor, 'FS_TB_DELETED', 'FsTrialBalanceLine', id, target, null, ip);
+    this.persist();
+    this.syncTenant(tenantId, 'fs:tb-deleted');
+    return { deletedId: id };
+  }
+
+  commitFsTrialBalanceImport(
+    tenantId: string,
+    financialYearId: string,
+    rows: Array<Omit<FsTrialBalanceLine, 'id' | 'tenantId' | 'financialYearId' | 'updatedAt'>>,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): { inserted: number; updated: number; lines: FsTrialBalanceLine[] } {
+    this.assertFsEnabled(tenantId);
+    this.assertFsYearEditable(tenantId, financialYearId);
+    const now = new Date().toISOString();
+    let inserted = 0;
+    let updated = 0;
+    const saved: FsTrialBalanceLine[] = [];
+
+    for (const r of rows) {
+      const key = (r.importKey || `${financialYearId}::${r.fundAccountId}::${r.accountCode}::${r.description}`)
+        .trim()
+        .toLowerCase();
+      const existing = this.state.fsTrialBalanceLines!.find(
+        (l) =>
+          l.tenantId === tenantId &&
+          l.financialYearId === financialYearId &&
+          (l.importKey || '').toLowerCase() === key
+      );
+      if (existing) {
+        existing.fundAccountId = r.fundAccountId;
+        existing.accountCode = r.accountCode.trim();
+        existing.description = r.description.trim();
+        existing.noteRef = r.noteRef.trim();
+        existing.category = r.category;
+        existing.originalBudget = Math.trunc(r.originalBudget);
+        existing.debit = Math.trunc(r.debit);
+        existing.credit = Math.trunc(r.credit);
+        existing.capitationPct = r.capitationPct;
+        existing.commitment = Math.trunc(r.commitment);
+        existing.comparativeAmount = Math.trunc(r.comparativeAmount);
+        existing.updatedAt = now;
+        saved.push(existing);
+        updated += 1;
+      } else {
+        const line: FsTrialBalanceLine = {
+          id: `fs-tb-${randomUUID().slice(0, 8)}`,
+          tenantId,
+          financialYearId,
+          fundAccountId: r.fundAccountId,
+          accountCode: r.accountCode.trim(),
+          description: r.description.trim(),
+          noteRef: r.noteRef.trim(),
+          category: r.category,
+          originalBudget: Math.trunc(r.originalBudget),
+          debit: Math.trunc(r.debit),
+          credit: Math.trunc(r.credit),
+          capitationPct: r.capitationPct,
+          commitment: Math.trunc(r.commitment),
+          comparativeAmount: Math.trunc(r.comparativeAmount),
+          importKey: key,
+          updatedAt: now,
+        };
+        this.state.fsTrialBalanceLines!.push(line);
+        saved.push(line);
+        inserted += 1;
+      }
+    }
+
+    this.appendFinanceAudit(
+      tenantId,
+      actor,
+      'FS_TB_IMPORTED',
+      'FsTrialBalanceLine',
+      financialYearId,
+      null,
+      { inserted, updated, totalRows: rows.length },
+      ip
+    );
+    this.persist();
+    this.syncTenant(tenantId, 'fs:tb-imported');
+    return { inserted, updated, lines: saved };
+  }
+
+  private upsertFsTrackerRecord<
+    T extends { id: string; tenantId: string; financialYearId: string; updatedAt: string }
+  >(
+    collectionKey:
+      | 'fsDepreciationItems'
+      | 'fsFeeArrears'
+      | 'fsOtherPayables'
+      | 'fsAccruals'
+      | 'fsInventoryItems'
+      | 'fsNotes',
+    idPrefix: string,
+    entityLabel: string,
+    tenantId: string,
+    input: Omit<T, 'id' | 'tenantId' | 'updatedAt'> & { id?: string },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): T {
+    this.assertFsEnabled(tenantId);
+    this.assertFsYearEditable(tenantId, input.financialYearId);
+    const list = (this.state[collectionKey] as unknown as T[]);
+    const now = new Date().toISOString();
+
+    if (input.id) {
+      const idx = list.findIndex((item) => item.id === input.id && item.tenantId === tenantId);
+      if (idx < 0) throw new ConflictError(`${entityLabel} record not found.`, 404);
+      const before = { ...list[idx] };
+      const updated = {
+        ...list[idx],
+        ...input,
+        id: list[idx].id,
+        tenantId,
+        updatedAt: now,
+      } as T;
+      list[idx] = updated;
+      this.appendFinanceAudit(tenantId, actor, `FS_${entityLabel.toUpperCase()}_UPDATED`, entityLabel, updated.id, before, updated, ip);
+      this.persist();
+      this.syncTenant(tenantId, `fs:${entityLabel}-updated`);
+      return updated;
+    }
+
+    const created = {
+      ...input,
+      id: `${idPrefix}-${randomUUID().slice(0, 8)}`,
+      tenantId,
+      updatedAt: now,
+    } as T;
+    list.push(created);
+    this.appendFinanceAudit(tenantId, actor, `FS_${entityLabel.toUpperCase()}_CREATED`, entityLabel, created.id, null, created, ip);
+    this.persist();
+    this.syncTenant(tenantId, `fs:${entityLabel}-created`);
+    return created;
+  }
+
+  private deleteFsTrackerRecord<
+    T extends { id: string; tenantId: string; financialYearId: string }
+  >(
+    collectionKey:
+      | 'fsDepreciationItems'
+      | 'fsFeeArrears'
+      | 'fsOtherPayables'
+      | 'fsAccruals'
+      | 'fsInventoryItems'
+      | 'fsNotes',
+    entityLabel: string,
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): { deletedId: string } {
+    this.assertFsEnabled(tenantId);
+    this.ensureFsArrays();
+    const list = (this.state[collectionKey] as unknown as T[]);
+    const idx = list.findIndex((item) => item.id === id && item.tenantId === tenantId);
+    if (idx < 0) throw new ConflictError(`${entityLabel} record not found.`, 404);
+    this.assertFsYearEditable(tenantId, list[idx].financialYearId);
+    const [removed] = list.splice(idx, 1);
+    this.appendFinanceAudit(tenantId, actor, `FS_${entityLabel.toUpperCase()}_DELETED`, entityLabel, id, removed, null, ip);
+    this.persist();
+    this.syncTenant(tenantId, `fs:${entityLabel}-deleted`);
+    return { deletedId: id };
+  }
+
+  upsertFsDepreciationItem(
+    tenantId: string,
+    input: Omit<FsDepreciationItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.upsertFsTrackerRecord<FsDepreciationItem>(
+      'fsDepreciationItems',
+      'fs-depr',
+      'Depreciation',
+      tenantId,
+      input,
+      actor,
+      ip
+    );
+  }
+  deleteFsDepreciationItem(
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.deleteFsTrackerRecord<FsDepreciationItem>('fsDepreciationItems', 'Depreciation', tenantId, id, actor, ip);
+  }
+
+  upsertFsFeeArrearsItem(
+    tenantId: string,
+    input: Omit<FsFeeArrearsItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.upsertFsTrackerRecord<FsFeeArrearsItem>(
+      'fsFeeArrears',
+      'fs-arr',
+      'FeeArrears',
+      tenantId,
+      { ...input, source: 'manual' },
+      actor,
+      ip
+    );
+  }
+  deleteFsFeeArrearsItem(
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.deleteFsTrackerRecord<FsFeeArrearsItem>('fsFeeArrears', 'FeeArrears', tenantId, id, actor, ip);
+  }
+
+  /**
+   * Syncs open student fee invoices into fsFeeArrears using reference IDs only.
+   * Deliberately copies ZERO student PII (no names, emails, or guardian contacts).
+   */
+  syncFsFeeArrearsFromInvoices(
+    tenantId: string,
+    financialYearId: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): { syncedCount: number; totalAmount: number; items: FsFeeArrearsItem[] } {
+    this.assertFsEnabled(tenantId);
+    this.assertFsYearEditable(tenantId, financialYearId);
+    const now = new Date().toISOString();
+
+    const openInvoices = (this.state.invoices || []).filter(
+      (inv) => inv.tenantId === tenantId && inv.balance > 0
+    );
+
+    // Keep manual entries; replace previous fees_sync rows for this FY
+    this.state.fsFeeArrears = this.state.fsFeeArrears!.filter(
+      (a) =>
+        !(a.tenantId === tenantId && a.financialYearId === financialYearId && a.source === 'fees_sync')
+    );
+
+    const created: FsFeeArrearsItem[] = [];
+    let totalAmount = 0;
+    for (const inv of openInvoices) {
+      const amountMinor = Math.round(inv.balance * 100);
+      totalAmount += amountMinor;
+      const item: FsFeeArrearsItem = {
+        id: `fs-arr-${randomUUID().slice(0, 8)}`,
+        tenantId,
+        financialYearId,
+        invoiceId: inv.id,
+        studentId: inv.studentId,
+        referenceLabel: inv.invoiceNumber,
+        classLabel: inv.grade || 'Unassigned',
+        amount: amountMinor,
+        dueDate: (inv.dueDate || now.slice(0, 10)).slice(0, 10),
+        source: 'fees_sync',
+        updatedAt: now,
+      };
+      this.state.fsFeeArrears!.push(item);
+      created.push(item);
+    }
+
+    this.appendFinanceAudit(
+      tenantId,
+      actor,
+      'FS_ARREARS_SYNCED',
+      'FsFeeArrears',
+      financialYearId,
+      null,
+      { syncedCount: created.length, totalAmountMinor: totalAmount },
+      ip
+    );
+    this.persist();
+    this.syncTenant(tenantId, 'fs:arrears-synced');
+    return { syncedCount: created.length, totalAmount, items: created };
+  }
+
+  upsertFsOtherPayableItem(
+    tenantId: string,
+    input: Omit<FsOtherPayableItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.upsertFsTrackerRecord<FsOtherPayableItem>(
+      'fsOtherPayables',
+      'fs-pay',
+      'OtherPayable',
+      tenantId,
+      input,
+      actor,
+      ip
+    );
+  }
+  deleteFsOtherPayableItem(
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.deleteFsTrackerRecord<FsOtherPayableItem>('fsOtherPayables', 'OtherPayable', tenantId, id, actor, ip);
+  }
+
+  upsertFsAccrualItem(
+    tenantId: string,
+    input: Omit<FsAccrualItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.upsertFsTrackerRecord<FsAccrualItem>(
+      'fsAccruals',
+      'fs-acc',
+      'Accrual',
+      tenantId,
+      input,
+      actor,
+      ip
+    );
+  }
+  deleteFsAccrualItem(
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.deleteFsTrackerRecord<FsAccrualItem>('fsAccruals', 'Accrual', tenantId, id, actor, ip);
+  }
+
+  upsertFsInventoryItem(
+    tenantId: string,
+    input: Omit<FsInventoryItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.upsertFsTrackerRecord<FsInventoryItem>(
+      'fsInventoryItems',
+      'fs-inv',
+      'Inventory',
+      tenantId,
+      input,
+      actor,
+      ip
+    );
+  }
+  deleteFsInventoryItem(
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.deleteFsTrackerRecord<FsInventoryItem>('fsInventoryItems', 'Inventory', tenantId, id, actor, ip);
+  }
+
+  upsertFsNoteItem(
+    tenantId: string,
+    input: Omit<FsNoteItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string },
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.upsertFsTrackerRecord<FsNoteItem>(
+      'fsNotes',
+      'fs-note',
+      'Note',
+      tenantId,
+      input,
+      actor,
+      ip
+    );
+  }
+  deleteFsNoteItem(
+    tenantId: string,
+    id: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    return this.deleteFsTrackerRecord<FsNoteItem>('fsNotes', 'Note', tenantId, id, actor, ip);
+  }
+
+  private computeChecksForYear(tenantId: string, financialYearId: string) {
+    const tenant = this.requireTenant(tenantId);
+    const fy = this.state.fsFinancialYears!.find(
+      (y) => y.id === financialYearId && y.tenantId === tenantId
+    );
+    if (!fy) throw new ConflictError('Financial year not found.', 404);
+    return buildFinancialStatementsReport({
+      currency: tenant.currency,
+      financialYear: fy,
+      fundAccounts: this.state.fsFundAccounts!.filter((x) => x.tenantId === tenantId),
+      trialBalanceLines: this.state.fsTrialBalanceLines!.filter((x) => x.tenantId === tenantId),
+      depreciationItems: this.state.fsDepreciationItems!.filter((x) => x.tenantId === tenantId),
+      feeArrears: this.state.fsFeeArrears!.filter((x) => x.tenantId === tenantId),
+      otherPayables: this.state.fsOtherPayables!.filter((x) => x.tenantId === tenantId),
+      accruals: this.state.fsAccruals!.filter((x) => x.tenantId === tenantId),
+      inventoryItems: this.state.fsInventoryItems!.filter((x) => x.tenantId === tenantId),
+      notes: this.state.fsNotes!.filter((x) => x.tenantId === tenantId),
+      approvedBudgets: (this.state.budgets || []).filter((b) => b.tenantId === tenantId),
+    });
+  }
+
+  prepareFsApproval(
+    tenantId: string,
+    financialYearId: string,
+    remarks: string | undefined,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): FsApprovalRecord {
+    this.assertFsEnabled(tenantId);
+    const fy = this.assertFsYearEditable(tenantId, financialYearId);
+    const report = this.computeChecksForYear(tenantId, financialYearId);
+    const now = new Date().toISOString();
+    let appRec = this.state.fsApprovals!.find(
+      (a) => a.tenantId === tenantId && a.financialYearId === financialYearId
+    );
+    const before = appRec ? { ...appRec } : null;
+    if (!appRec) {
+      appRec = {
+        id: `fs-app-${randomUUID().slice(0, 8)}`,
+        tenantId,
+        financialYearId,
+        status: 'Prepared',
+        locked: false,
+        updatedAt: now,
+      };
+      this.state.fsApprovals!.push(appRec);
+    }
+    appRec.status = 'Prepared';
+    appRec.preparedBy = actor.fullName || actor.email;
+    appRec.preparedByUserId = actor.id;
+    appRec.preparedAt = now;
+    if (remarks !== undefined) appRec.approvalRemarks = remarks.trim();
+    appRec.checksSnapshot = {
+      allPassed: report.allChecksPassed,
+      surplusCheckDiff: report.checks[0].difference,
+      positionCheckDiff: report.checks[1].difference,
+      cashCheckDiff: report.checks[2].difference,
+      netAssetsCheckDiff: report.checks[3].difference,
+    };
+    appRec.updatedAt = now;
+    fy.preparedBy = actor.fullName || actor.email;
+    fy.updatedAt = now;
+
+    this.appendFinanceAudit(tenantId, actor, 'FS_PREPARED', 'FsApprovalRecord', appRec.id, before, appRec, ip);
+    this.persist();
+    this.syncTenant(tenantId, 'fs:approval-prepared');
+    return appRec;
+  }
+
+  approveFsStatements(
+    tenantId: string,
+    financialYearId: string,
+    remarks: string | undefined,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): FsApprovalRecord {
+    this.assertFsEnabled(tenantId);
+    const fy = this.assertFsYearEditable(tenantId, financialYearId);
+    const report = this.computeChecksForYear(tenantId, financialYearId);
+    if (!report.allChecksPassed) {
+      const failing = report.checks
+        .filter((c) => !c.passed)
+        .map((c) => `${c.label} (diff ${c.difference})`)
+        .join('; ');
+      throw new ConflictError(
+        `Cannot approve statements until all 4 balance checks pass. Failing: ${failing}`,
+        409
+      );
+    }
+    const now = new Date().toISOString();
+    let appRec = this.state.fsApprovals!.find(
+      (a) => a.tenantId === tenantId && a.financialYearId === financialYearId
+    );
+    const before = appRec ? { ...appRec } : null;
+    if (!appRec) {
+      appRec = {
+        id: `fs-app-${randomUUID().slice(0, 8)}`,
+        tenantId,
+        financialYearId,
+        status: 'Approved',
+        locked: true,
+        updatedAt: now,
+      };
+      this.state.fsApprovals!.push(appRec);
+    }
+    appRec.status = 'Approved';
+    appRec.locked = true;
+    appRec.approvedBy = actor.fullName || actor.email;
+    appRec.approvedByUserId = actor.id;
+    appRec.approvedAt = now;
+    if (remarks !== undefined) appRec.approvalRemarks = remarks.trim();
+    appRec.checksSnapshot = {
+      allPassed: true,
+      surplusCheckDiff: 0,
+      positionCheckDiff: 0,
+      cashCheckDiff: 0,
+      netAssetsCheckDiff: 0,
+    };
+    appRec.updatedAt = now;
+    fy.status = 'closed';
+    fy.updatedAt = now;
+
+    this.appendFinanceAudit(tenantId, actor, 'FS_APPROVED_LOCKED', 'FsApprovalRecord', appRec.id, before, appRec, ip);
+    this.persist();
+    this.syncTenant(tenantId, 'fs:approval-approved');
+    return appRec;
+  }
+
+  reopenFsStatements(
+    tenantId: string,
+    financialYearId: string,
+    reason: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ): FsApprovalRecord {
+    this.assertFsEnabled(tenantId);
+    this.ensureFsArrays();
+    const fy = this.state.fsFinancialYears!.find(
+      (y) => y.id === financialYearId && y.tenantId === tenantId
+    );
+    if (!fy) throw new ConflictError('Financial year not found.', 404);
+    const appRec = this.state.fsApprovals!.find(
+      (a) => a.tenantId === tenantId && a.financialYearId === financialYearId
+    );
+    if (!appRec) throw new ConflictError('Approval record not found.', 404);
+    const now = new Date().toISOString();
+    const before = { ...appRec };
+    appRec.status = 'Reopened';
+    appRec.locked = false;
+    appRec.reopenedBy = actor.fullName || actor.email;
+    appRec.reopenedByUserId = actor.id;
+    appRec.reopenedAt = now;
+    appRec.reopenReason = reason.trim();
+    appRec.updatedAt = now;
+    fy.status = 'open';
+    fy.updatedAt = now;
+
+    this.appendFinanceAudit(
+      tenantId,
+      actor,
+      'FS_REOPENED',
+      'FsApprovalRecord',
+      appRec.id,
+      before,
+      { ...appRec, reason: reason.trim() },
+      ip
+    );
+    this.persist();
+    this.syncTenant(tenantId, 'fs:approval-reopened');
+    return appRec;
+  }
+
+  exportFsTenantBackup(
+    tenantId: string,
+    actor: Pick<TenantUser, 'id' | 'fullName' | 'email' | 'role'>,
+    ip?: string
+  ) {
+    const tenant = this.assertFsEnabled(tenantId);
+    const now = new Date().toISOString();
+    const bundle = this.getFinancialStatementsBundle(tenantId);
+    tenant.fsLastBackupAt = now;
+    this.appendFinanceAudit(
+      tenantId,
+      actor,
+      'FS_BACKUP_EXPORTED',
+      'Tenant',
+      tenantId,
+      null,
+      { exportedAt: now, financialYears: bundle.financialYears.length, lines: bundle.trialBalanceLines.length },
+      ip
+    );
+    this.persist();
+    return {
+      kind: 'elimunest-financial-statements-backup',
+      exportedAt: now,
+      tenantId,
+      tenantName: tenant.name,
+      currency: tenant.currency,
+      data: bundle,
     };
   }
 }

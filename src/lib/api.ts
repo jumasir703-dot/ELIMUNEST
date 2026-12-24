@@ -41,6 +41,16 @@ import type {
   FeeWaiverMode,
   FeeWaiverRecord,
   FinanceAuditEntry,
+  FsAccrualItem,
+  FsApprovalRecord,
+  FsDepreciationItem,
+  FsFeeArrearsItem,
+  FsFinancialYear,
+  FsFundAccount,
+  FsInventoryItem,
+  FsNoteItem,
+  FsOtherPayableItem,
+  FsTrialBalanceLine,
   GroupAuditEntry,
   GroupDirectorAnalyticsPayload,
   ImpersonatorMeta,
@@ -2130,6 +2140,283 @@ export const saasApi = {
     });
   },
 
+  // Accrual Financial Statements Add-On (inside Finance & Accounting)
+  setTenantAccrualStatementsEnabled(tenantId: string, enabled: boolean, viaDev = false) {
+    const path = viaDev
+      ? `/api/dev/tenants/${tenantId}/financial-statements`
+      : `/api/tenants/${tenantId}/financial-statements`;
+    return apiRequest<{ tenant: Tenant }>(path, {
+      method: 'PUT',
+      tenantId: viaDev ? undefined : tenantId,
+      body: JSON.stringify({ enabled }),
+    });
+  },
+
+  getFinancialStatementsBundle(tenantId: string) {
+    return apiRequest<{
+      currency: CurrencyCode;
+      accrualStatementsEnabled: boolean;
+      fsLastBackupAt?: string;
+      fsBackupOverdueDays: number;
+      financialYears: FsFinancialYear[];
+      fundAccounts: FsFundAccount[];
+      trialBalanceLines: FsTrialBalanceLine[];
+      depreciationItems: FsDepreciationItem[];
+      feeArrears: FsFeeArrearsItem[];
+      otherPayables: FsOtherPayableItem[];
+      accruals: FsAccrualItem[];
+      inventoryItems: FsInventoryItem[];
+      notes: FsNoteItem[];
+      approvals: FsApprovalRecord[];
+      budgets: BudgetAllocation[];
+    }>('/api/finance/statements', { tenantId });
+  },
+
+  seedSampleFinancialStatements(tenantId: string) {
+    return apiRequest<{ financialYears: FsFinancialYear[] }>(
+      '/api/finance/statements/seed-sample',
+      { method: 'POST', tenantId }
+    );
+  },
+
+  updateFsSettings(tenantId: string, payload: { fsBackupOverdueDays: number }) {
+    return apiRequest<{ fsBackupOverdueDays: number }>('/api/finance/statements/settings', {
+      method: 'PUT',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  upsertFsFinancialYear(
+    tenantId: string,
+    payload: Omit<FsFinancialYear, 'id' | 'tenantId' | 'createdAt' | 'updatedAt' | 'preparedBy'> & { id?: string }
+  ) {
+    return apiRequest<{ financialYear: FsFinancialYear }>('/api/finance/statements/years', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  upsertFsFundAccount(
+    tenantId: string,
+    payload: { id?: string; name: string; code: string; description?: string; sortOrder?: number }
+  ) {
+    return apiRequest<{ fundAccount: FsFundAccount }>('/api/finance/statements/funds', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFsFundAccount(tenantId: string, id: string) {
+    return apiRequest<{ deletedId: string }>(`/api/finance/statements/funds/${id}`, {
+      method: 'DELETE',
+      tenantId,
+    });
+  },
+
+  upsertFsTrialBalanceLine(
+    tenantId: string,
+    payload: Omit<FsTrialBalanceLine, 'id' | 'tenantId' | 'updatedAt'> & { id?: string }
+  ) {
+    return apiRequest<{ line: FsTrialBalanceLine }>('/api/finance/statements/trial-balance', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFsTrialBalanceLine(tenantId: string, id: string) {
+    return apiRequest<{ deletedId: string }>(`/api/finance/statements/trial-balance/${id}`, {
+      method: 'DELETE',
+      tenantId,
+    });
+  },
+
+  importFsTrialBalance(
+    tenantId: string,
+    payload: {
+      financialYearId: string;
+      defaultFundAccountId?: string;
+      mode: 'preview' | 'commit';
+      fileBase64?: string;
+      csvText?: string;
+      columnMap?: Record<string, string>;
+    }
+  ) {
+    return apiRequest<{
+      mode: 'preview' | 'commit';
+      totalRows: number;
+      validCount: number;
+      errorCount: number;
+      errors: Array<{ rowNumber: number; field: string; message: string }>;
+      preview?: Array<{
+        rowNumber: number;
+        fundAccountId: string;
+        fundName: string;
+        accountCode: string;
+        description: string;
+        noteRef: string;
+        category: string;
+        originalBudget: number;
+        debit: number;
+        credit: number;
+        capitationPct: number;
+        commitment: number;
+        comparativeAmount: number;
+      }>;
+      inserted?: number;
+      updated?: number;
+    }>('/api/finance/statements/trial-balance/import', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  upsertFsDepreciation(
+    tenantId: string,
+    payload: Omit<FsDepreciationItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string }
+  ) {
+    return apiRequest<{ item: FsDepreciationItem }>('/api/finance/statements/depreciation', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFsDepreciation(tenantId: string, id: string) {
+    return apiRequest<{ deletedId: string }>(`/api/finance/statements/depreciation/${id}`, {
+      method: 'DELETE',
+      tenantId,
+    });
+  },
+
+  upsertFsFeeArrears(
+    tenantId: string,
+    payload: Omit<FsFeeArrearsItem, 'id' | 'tenantId' | 'updatedAt' | 'source'> & { id?: string }
+  ) {
+    return apiRequest<{ item: FsFeeArrearsItem }>('/api/finance/statements/arrears', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  syncFsFeeArrears(tenantId: string, financialYearId: string) {
+    return apiRequest<{ syncedCount: number; totalAmount: number; items: FsFeeArrearsItem[] }>(
+      '/api/finance/statements/arrears/sync',
+      { method: 'POST', tenantId, body: JSON.stringify({ financialYearId }) }
+    );
+  },
+
+  deleteFsFeeArrears(tenantId: string, id: string) {
+    return apiRequest<{ deletedId: string }>(`/api/finance/statements/arrears/${id}`, {
+      method: 'DELETE',
+      tenantId,
+    });
+  },
+
+  upsertFsOtherPayable(
+    tenantId: string,
+    payload: Omit<FsOtherPayableItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string }
+  ) {
+    return apiRequest<{ item: FsOtherPayableItem }>('/api/finance/statements/payables', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFsOtherPayable(tenantId: string, id: string) {
+    return apiRequest<{ deletedId: string }>(`/api/finance/statements/payables/${id}`, {
+      method: 'DELETE',
+      tenantId,
+    });
+  },
+
+  upsertFsAccrual(
+    tenantId: string,
+    payload: Omit<FsAccrualItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string }
+  ) {
+    return apiRequest<{ item: FsAccrualItem }>('/api/finance/statements/accruals', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFsAccrual(tenantId: string, id: string) {
+    return apiRequest<{ deletedId: string }>(`/api/finance/statements/accruals/${id}`, {
+      method: 'DELETE',
+      tenantId,
+    });
+  },
+
+  upsertFsInventory(
+    tenantId: string,
+    payload: Omit<FsInventoryItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string }
+  ) {
+    return apiRequest<{ item: FsInventoryItem }>('/api/finance/statements/inventory', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFsInventory(tenantId: string, id: string) {
+    return apiRequest<{ deletedId: string }>(`/api/finance/statements/inventory/${id}`, {
+      method: 'DELETE',
+      tenantId,
+    });
+  },
+
+  upsertFsNote(
+    tenantId: string,
+    payload: Omit<FsNoteItem, 'id' | 'tenantId' | 'updatedAt'> & { id?: string }
+  ) {
+    return apiRequest<{ item: FsNoteItem }>('/api/finance/statements/notes', {
+      method: 'POST',
+      tenantId,
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteFsNote(tenantId: string, id: string) {
+    return apiRequest<{ deletedId: string }>(`/api/finance/statements/notes/${id}`, {
+      method: 'DELETE',
+      tenantId,
+    });
+  },
+
+  prepareFsApproval(tenantId: string, payload: { financialYearId: string; remarks?: string }) {
+    return apiRequest<{ approval: FsApprovalRecord }>(
+      '/api/finance/statements/approvals/prepare',
+      { method: 'POST', tenantId, body: JSON.stringify(payload) }
+    );
+  },
+
+  approveFsStatements(tenantId: string, payload: { financialYearId: string; remarks?: string }) {
+    return apiRequest<{ approval: FsApprovalRecord }>(
+      '/api/finance/statements/approvals/approve',
+      { method: 'POST', tenantId, body: JSON.stringify(payload) }
+    );
+  },
+
+  reopenFsStatements(tenantId: string, payload: { financialYearId: string; reason: string }) {
+    return apiRequest<{ approval: FsApprovalRecord }>(
+      '/api/finance/statements/approvals/reopen',
+      { method: 'POST', tenantId, body: JSON.stringify(payload) }
+    );
+  },
+
+  downloadFsBackup(tenantId: string) {
+    return apiRequest<Record<string, unknown>>('/api/finance/statements/backup', {
+      tenantId,
+    });
+  },
+
   createAnnouncement(
     tenantId: string,
     payload: {
@@ -3066,7 +3353,17 @@ export function useTenantSocket(
     function connect() {
       if (!active || !tenantId || !enabled) return;
       // Browser sends the HttpOnly session cookie automatically on same-origin handshake.
-      const socket = new WebSocket(resolveWsUrl());
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(resolveWsUrl());
+      } catch {
+        setConnected(false);
+        reconnectTimer = setTimeout(() => {
+          retryDelay = Math.min(8000, retryDelay * 1.5);
+          connect();
+        }, retryDelay);
+        return;
+      }
       wsRef.current = socket;
 
       socket.onopen = () => {

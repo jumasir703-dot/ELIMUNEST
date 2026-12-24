@@ -968,6 +968,27 @@ export function DeveloperPanel({
     }
   }
 
+  async function handleToggleAccrualStatements(tenantId: string, enabled: boolean) {
+    setSubSaving(true);
+    try {
+      const res = await saasApi.setTenantAccrualStatementsEnabled(tenantId, enabled, true);
+      onNotify(
+        enabled
+          ? `Enabled Financial Statements add-on for ${res.tenant.name}.`
+          : `Disabled Financial Statements add-on for ${res.tenant.name}.`,
+        enabled ? 'success' : 'info'
+      );
+      await loadControlPlaneData();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Failed to update Financial Statements add-on.',
+        'error'
+      );
+    } finally {
+      setSubSaving(false);
+    }
+  }
+
   async function handleLaunchImpersonation() {
     if (!selectedImpTarget) return;
     setImpLaunching(true);
@@ -3277,6 +3298,39 @@ export function DeveloperPanel({
                     </form>
 
                     {/* Account Suspension / Kill Switch */}
+                    <div className="space-y-3 rounded-xl border border-blue-200 bg-white p-5 dark:border-blue-900/60 dark:bg-slate-900">
+                      <div className="flex items-center justify-between">
+                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                          Financial Statements Add-On
+                        </div>
+                        <span className="font-mono text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                          {selectedSubRow.tenant.accrualStatementsEnabled ? 'Enabled' : 'Disabled'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-400">
+                        Unlock accrual financial statements inside Finance &amp; Accounting for{' '}
+                        <span className="font-semibold">{selectedSubRow.tenant.name}</span>.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={subSaving}
+                        onClick={() =>
+                          handleToggleAccrualStatements(
+                            selectedSubRow.tenant.id,
+                            !selectedSubRow.tenant.accrualStatementsEnabled
+                          )
+                        }
+                        className={`w-full rounded-lg px-4 py-2 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                          selectedSubRow.tenant.accrualStatementsEnabled
+                            ? 'border border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                            : 'bg-blue-600 text-white hover:bg-blue-700'
+                        }`}
+                      >
+                        {selectedSubRow.tenant.accrualStatementsEnabled
+                          ? 'Disable Financial Statements Add-On'
+                          : 'Enable Financial Statements Add-On'}
+                      </button>
+                    </div>
                     <div className="space-y-3 rounded-xl border border-red-200 bg-white p-5 dark:border-red-900/60 dark:bg-slate-900">
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2 text-xs font-bold text-red-700 dark:text-red-400">

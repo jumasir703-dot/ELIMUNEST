@@ -16,10 +16,31 @@ import {
   createExpenseBodySchema,
   createStaffUserBodySchema,
   enrollStudentBodySchema,
+  fsAccountCategorySchema,
+  fsAccrualItemSchema,
+  fsApprovalApproveSchema,
+  fsApprovalPrepareSchema,
+  fsApprovalReopenSchema,
+  fsDepreciationItemSchema,
+  fsFeeArrearsItemSchema,
+  fsFinancialYearSchema,
+  fsFundAccountSchema,
+  fsImportTrialBalanceSchema,
+  fsInventoryItemSchema,
+  fsNoteItemSchema,
+  fsOtherPayableItemSchema,
+  fsSettingsSchema,
+  fsToggleAddonSchema,
+  fsTrialBalanceLineSchema,
   loginBodySchema,
   mpesaC2bCallbackSchema,
   registerUserBodySchema,
 } from './server/lib/validationSchemas.ts';
+import {
+  ExcelSecurityError,
+  parseBase64XlsxWithLimits,
+  parseCsvTextWithLimits,
+} from './server/lib/excelSecurity.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   ConflictError,
@@ -66,7 +87,6 @@ import {
   readPrivateUpload,
   verifySignedFileToken,
 } from './server/lib/fileSecurity.ts';
-import { ExcelSecurityError } from './server/lib/excelSecurity.ts';
 import { getModuleAccessLevel, type TenantUser, type WsServerEvent } from './src/shared/types.ts';
 
 function resolveServerPort(): number {
@@ -243,7 +263,7 @@ const standardJsonParser = express.json({ limit: '1mb' });
 const largeJsonParser = express.json({ limit: '12mb' });
 const gzipBinaryParser = express.raw({ type: ['application/gzip', 'application/x-gzip', 'application/octet-stream'], limit: '15mb' });
 const LARGE_PAYLOAD_ROUTE_RE =
-  /^\/api\/(finance\/expenses(\/[^/]+\/attachments)?|finance\/reconciliation\/import|exams\/scores\/batch|fees\/payments\/batch|students\/import|dev\/database\/restore|admin\/tenants(\/[^/]+\/(branding|metadata))?|tenants(\/[^/]+\/branding)?)$/i;
+  /^\/api\/(finance\/expenses(\/[^/]+\/attachments)?|finance\/reconciliation\/import|finance\/statements\/trial-balance\/import|exams\/scores\/batch|fees\/payments\/batch|students\/import|dev\/database\/restore|admin\/tenants(\/[^/]+\/(branding|metadata))?|tenants(\/[^/]+\/branding)?)$/i;
 
 app.use((req, res, next) => {
   if (
@@ -884,21 +904,26 @@ app.post('/api/auth/forgot-password/verify', passwordResetLimiter, async (req, r
 });
 
 app.post('/api/auth/logout', async (req, res) => {
-  const token = extractSessionCookieToken(req);
-  if (token) {
-    const resolved = resolveLiveSessionFromToken(
-      token,
-      (userId) => store.getUserById(userId),
-      (tid) => store.getTenantStatusInfo(tid),
-      (sid) => store.getSessionStatus(sid)
-    );
-    if (resolved.ok) {
-      store.revokeSessionById(resolved.claims.sid);
-      await store.flushRemotePersist();
+  try {
+    const token = extractSessionCookieToken(req);
+    if (token) {
+      const resolved = resolveLiveSessionFromToken(
+        token,
+        (userId) => store.getUserById(userId),
+        (tid) => store.getTenantStatusInfo(tid),
+        (sid) => store.getSessionStatus(sid)
+      );
+      if (resolved.ok) {
+        store.revokeSessionById(resolved.claims.sid);
+        await store.flushRemotePersist();
+      }
     }
+  } catch (err) {
+    console.warn('[elimuNest] Logout persistence flush warning:', err);
+  } finally {
+    clearAuthCookies(req, res);
+    res.json({ ok: true });
   }
-  clearAuthCookies(req, res);
-  res.json({ ok: true });
 });
 
 // Authenticated Per-Tenant Safaricom Daraja C2B Paybill Webhook (secret path param + IP allowlist + schema validation)
@@ -1396,6 +1421,30 @@ app.patch(
       );
       await store.flushRemotePersist();
       res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.put(
+  '/api/dev/tenants/:id/financial-statements',
+  requireDeveloperAuth('dev:tenants'),
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const parsed = fsToggleAddonSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payload.' });
+        return;
+      }
+      const tenant = store.setTenantAccrualStatementsEnabled(
+        String(req.params.id),
+        parsed.data.enabled,
+        req.authUser!,
+        req.ip
+      );
+      await store.flushRemotePersist();
+      res.json({ tenant });
     } catch (err) {
       next(err);
     }
@@ -2119,6 +2168,30 @@ app.put(
         String(req.params.id),
         Boolean(req.body?.enabled),
         req.authUser!
+      );
+      res.json({ tenant });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.put(
+  '/api/tenants/:id/financial-statements',
+  requireRole('Developer', 'Super Admin'),
+  (req: AuthenticatedRequest, res, next) => {
+    try {
+      assertTenantParamAccess(req, String(req.params.id));
+      const parsed = fsToggleAddonSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payload.' });
+        return;
+      }
+      const tenant = store.setTenantAccrualStatementsEnabled(
+        String(req.params.id),
+        parsed.data.enabled,
+        req.authUser!,
+        req.ip
       );
       res.json({ tenant });
     } catch (err) {
@@ -3275,7 +3348,11 @@ const budgetApprovalGuard = [
 ];
 app.use('/api/fees', ...financeGuard);
 app.use('/api/finance', (req: AuthenticatedRequest, res, next) => {
-  if (req.method === 'PATCH' && req.path === '/budgets/approval') {
+  if (
+    (req.method === 'PATCH' && req.path === '/budgets/approval') ||
+    (req.method === 'GET' && req.path === '/statements') ||
+    (req.method === 'POST' && req.path === '/statements/approvals/approve')
+  ) {
     next();
     return;
   }
@@ -3829,6 +3906,569 @@ app.delete('/api/finance/approvals/:id', (req: AuthenticatedRequest, res, next) 
   }
 });
 
+/* ============================================================================
+ * Finance & Accounting: Accrual Financial Statements Add-On
+ * All routes reject mass-assignment keys, validate with strict Zod schemas,
+ * scope strictly by getTenantId(req), and gate on tenant.accrualStatementsEnabled.
+ * ============================================================================ */
+
+const fsReadGuard = [
+  requireRole('Developer', 'Super Admin', 'Admin', 'Bursar', 'Budget Approver'),
+  requireModule('fees', { allowReadOnlyMutation: true }),
+];
+const fsWriteGuard = [
+  requireRole('Developer', 'Super Admin', 'Admin', 'Bursar'),
+  requireModule('fees'),
+];
+const fsAdminGuard = [
+  requireRole('Developer', 'Super Admin', 'Admin'),
+  requireModule('fees'),
+];
+
+const rejectFsMassAssignment = (
+  req: AuthenticatedRequest,
+  res: Response,
+  extraForbidden: string[] = ['preparedBy', 'preparedByUserId', 'preparedAt', 'reopenedBy', 'locked']
+): boolean => {
+  const massCheck = assertNoMassAssignmentKeys(req.body, extraForbidden);
+  if (!massCheck.ok) {
+    res.status(400).json({ error: `Field "${massCheck.field}" cannot be supplied by the client.` });
+    return true;
+  }
+  return false;
+};
+
+app.get('/api/finance/statements', ...fsReadGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    const tenantId = getTenantId(req);
+    res.json(store.getFinancialStatementsBundle(tenantId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/seed-sample', ...fsAdminGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (process.env.NODE_ENV === 'production') {
+      res.status(403).json({ error: 'Sample data seeding is disabled in production.' });
+      return;
+    }
+    const tenantId = getTenantId(req);
+    store.seedSampleFinancialStatementsForTenant(tenantId);
+    res.json(store.getFinancialStatementsBundle(tenantId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/finance/statements/settings', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsSettingsSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid settings payload.' });
+      return;
+    }
+    const tenantId = getTenantId(req);
+    const tenant = store.updateFsSettings(tenantId, parsed.data, req.authUser!, req.ip);
+    res.json({ fsBackupOverdueDays: tenant.fsBackupOverdueDays ?? 14 });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/years', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsFinancialYearSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid financial year payload.' });
+      return;
+    }
+    const tenantId = getTenantId(req);
+    const financialYear = store.upsertFsFinancialYear(tenantId, parsed.data, req.authUser!, req.ip);
+    res.status(parsed.data.id ? 200 : 201).json({ financialYear });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/funds', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsFundAccountSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid fund account payload.' });
+      return;
+    }
+    const tenantId = getTenantId(req);
+    const fundAccount = store.upsertFsFundAccount(tenantId, parsed.data, req.authUser!, req.ip);
+    res.status(parsed.data.id ? 200 : 201).json({ fundAccount });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/finance/statements/funds/:id', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    const tenantId = getTenantId(req);
+    res.json(store.deleteFsFundAccount(tenantId, String(req.params.id), req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/trial-balance', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsTrialBalanceLineSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid trial balance line payload.' });
+      return;
+    }
+    const tenantId = getTenantId(req);
+    const line = store.upsertFsTrialBalanceLine(tenantId, parsed.data, req.authUser!, req.ip);
+    res.status(parsed.data.id ? 200 : 201).json({ line });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/finance/statements/trial-balance/:id', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    const tenantId = getTenantId(req);
+    res.json(store.deleteFsTrialBalanceLine(tenantId, String(req.params.id), req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post(
+  '/api/finance/statements/trial-balance/import',
+  expensiveOpLimiter,
+  ...fsWriteGuard,
+  async (req: AuthenticatedRequest, res, next) => {
+    try {
+      if (rejectFsMassAssignment(req, res)) return;
+      const parsed = fsImportTrialBalanceSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid import payload.' });
+        return;
+      }
+      const tenantId = getTenantId(req);
+      const bundle = store.getFinancialStatementsBundle(tenantId);
+      const fy = bundle.financialYears.find((y) => y.id === parsed.data.financialYearId);
+      if (!fy) {
+        res.status(404).json({ error: 'Financial year not found for this school.' });
+        return;
+      }
+
+      let rawRows: Array<Record<string, unknown>> = [];
+      try {
+        if (parsed.data.fileBase64) {
+          rawRows = await parseBase64XlsxWithLimits(parsed.data.fileBase64, {
+            headerHints: ['description', 'debit', 'credit', 'category', 'fund', 'account'],
+          });
+        } else if (parsed.data.csvText) {
+          rawRows = parseCsvTextWithLimits(parsed.data.csvText);
+        }
+      } catch (err) {
+        if (err instanceof ExcelSecurityError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        throw err;
+      }
+
+      const map = parsed.data.columnMap || {};
+      const pick = (row: Record<string, unknown>, field: string, aliases: string[]): unknown => {
+        const mappedCol = map[field];
+        if (mappedCol && mappedCol in row) return row[mappedCol];
+        const lowerKeys = new Map(Object.keys(row).map((k) => [k.trim().toLowerCase(), k]));
+        for (const alias of aliases) {
+          const found = lowerKeys.get(alias.toLowerCase());
+          if (found) return row[found];
+        }
+        return undefined;
+      };
+
+      const toMinor = (val: unknown): number => {
+        if (val === undefined || val === null || String(val).trim() === '') return 0;
+        const clean = String(val).replace(/,/g, '').trim();
+        const num = Number(clean);
+        if (!Number.isFinite(num)) return NaN;
+        return Math.round(num * 100);
+      };
+
+      const errors: Array<{ rowNumber: number; field: string; message: string }> = [];
+      const validRows: Array<{
+        rowNumber: number;
+        fundAccountId: string;
+        fundName: string;
+        accountCode: string;
+        description: string;
+        noteRef: string;
+        category: ReturnType<typeof fsAccountCategorySchema.parse>;
+        originalBudget: number;
+        debit: number;
+        credit: number;
+        capitationPct: number;
+        commitment: number;
+        comparativeAmount: number;
+        importKey: string;
+      }> = [];
+
+      const defaultFund =
+        bundle.fundAccounts.find((f) => f.id === parsed.data.defaultFundAccountId) ||
+        bundle.fundAccounts[0];
+
+      rawRows.forEach((raw, idx) => {
+        const rowNumber = idx + 2;
+        const desc = String(pick(raw, 'description', ['description', 'account', 'account name', 'item']) ?? '').trim();
+        const code = String(pick(raw, 'accountCode', ['accountcode', 'account_code', 'code', 'account code']) ?? '').trim();
+        const noteRef = String(pick(raw, 'noteRef', ['noteref', 'note_ref', 'note', 'note ref']) ?? '').trim();
+        const fundRaw = String(pick(raw, 'fund', ['fund', 'fundaccount', 'fund_account', 'fund account', 'fundcode']) ?? '').trim();
+        const catRaw = String(pick(raw, 'category', ['category', 'type', 'class']) ?? '').trim().toLowerCase().replace(/\s+/g, '_');
+
+        const matchedFund =
+          (fundRaw
+            ? bundle.fundAccounts.find(
+                (f) =>
+                  f.id === fundRaw ||
+                  f.code.toLowerCase() === fundRaw.toLowerCase() ||
+                  f.name.toLowerCase() === fundRaw.toLowerCase()
+              )
+            : undefined) || defaultFund;
+
+        if (!matchedFund) {
+          errors.push({ rowNumber, field: 'fund', message: `Unknown fund account "${fundRaw || '(blank)'}".` });
+          return;
+        }
+        if (desc.length < 2) {
+          errors.push({ rowNumber, field: 'description', message: 'Description must be at least 2 characters.' });
+          return;
+        }
+        const catParsed = fsAccountCategorySchema.safeParse(catRaw || 'expense');
+        if (!catParsed.success) {
+          errors.push({ rowNumber, field: 'category', message: `Invalid category "${catRaw}".` });
+          return;
+        }
+
+        const debit = toMinor(pick(raw, 'debit', ['debit', 'dr', 'debit amount']));
+        const credit = toMinor(pick(raw, 'credit', ['credit', 'cr', 'credit amount']));
+        const originalBudget = toMinor(pick(raw, 'originalBudget', ['originalbudget', 'original_budget', 'budget', 'original budget']));
+        const commitment = toMinor(pick(raw, 'commitment', ['commitment', 'commitments']));
+        const comparativeAmount = toMinor(pick(raw, 'comparativeAmount', ['comparativeamount', 'comparative_amount', 'comparative', 'prior year']));
+        const capRaw = Number(pick(raw, 'capitationPct', ['capitationpct', 'capitation_pct', 'capitation %', 'capitation']) ?? 0);
+        const capitationPct = Number.isFinite(capRaw) ? Math.max(0, Math.min(100, capRaw)) : 0;
+
+        if ([debit, credit, originalBudget, commitment, comparativeAmount].some((n) => Number.isNaN(n))) {
+          errors.push({ rowNumber, field: 'amount', message: 'One or more numeric columns contain invalid numbers.' });
+          return;
+        }
+        if (debit < 0 || credit < 0 || originalBudget < 0 || commitment < 0) {
+          errors.push({ rowNumber, field: 'amount', message: 'Debit, credit, budget, and commitment cannot be negative.' });
+          return;
+        }
+
+        const rawKey = String(pick(raw, 'importKey', ['importkey', 'import_key', 'key']) ?? '').trim();
+        const importKey = (rawKey || `${fy.id}::${matchedFund.code}::${code}::${desc}`).toLowerCase();
+
+        validRows.push({
+          rowNumber,
+          fundAccountId: matchedFund.id,
+          fundName: matchedFund.name,
+          accountCode: code,
+          description: desc,
+          noteRef,
+          category: catParsed.data,
+          originalBudget,
+          debit,
+          credit,
+          capitationPct,
+          commitment,
+          comparativeAmount,
+          importKey,
+        });
+      });
+
+      if (parsed.data.mode === 'preview') {
+        res.json({
+          mode: 'preview',
+          totalRows: rawRows.length,
+          validCount: validRows.length,
+          errorCount: errors.length,
+          errors,
+          preview: validRows,
+        });
+        return;
+      }
+
+      if (errors.length > 0 && validRows.length === 0) {
+        res.status(400).json({
+          error: 'No valid rows found to import.',
+          totalRows: rawRows.length,
+          validCount: 0,
+          errorCount: errors.length,
+          errors,
+        });
+        return;
+      }
+
+      const result = store.commitFsTrialBalanceImport(
+        tenantId,
+        fy.id,
+        validRows.map(({ rowNumber: _r, fundName: _f, ...rest }) => rest),
+        req.authUser!,
+        req.ip
+      );
+      res.status(200).json({
+        mode: 'commit',
+        totalRows: rawRows.length,
+        validCount: validRows.length,
+        errorCount: errors.length,
+        errors,
+        ...result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Trackers: Depreciation, Fee Arrears (+ Sync from Fees), Other Payables, Accruals, Inventory, Notes
+app.post('/api/finance/statements/depreciation', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsDepreciationItemSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid depreciation payload.' });
+      return;
+    }
+    const item = store.upsertFsDepreciationItem(getTenantId(req), parsed.data, req.authUser!, req.ip);
+    res.status(parsed.data.id ? 200 : 201).json({ item });
+  } catch (err) {
+    next(err);
+  }
+});
+app.delete('/api/finance/statements/depreciation/:id', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    res.json(store.deleteFsDepreciationItem(getTenantId(req), String(req.params.id), req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/arrears', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsFeeArrearsItemSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid fee arrears payload.' });
+      return;
+    }
+    const item = store.upsertFsFeeArrearsItem(
+      getTenantId(req),
+      { ...parsed.data, source: 'manual' },
+      req.authUser!,
+      req.ip
+    );
+    res.status(parsed.data.id ? 200 : 201).json({ item });
+  } catch (err) {
+    next(err);
+  }
+});
+app.post('/api/finance/statements/arrears/sync', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const financialYearId = String(req.body?.financialYearId || '').trim();
+    if (!financialYearId) {
+      res.status(400).json({ error: 'financialYearId is required.' });
+      return;
+    }
+    res.json(store.syncFsFeeArrearsFromInvoices(getTenantId(req), financialYearId, req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+app.delete('/api/finance/statements/arrears/:id', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    res.json(store.deleteFsFeeArrearsItem(getTenantId(req), String(req.params.id), req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/payables', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsOtherPayableItemSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid payable payload.' });
+      return;
+    }
+    const item = store.upsertFsOtherPayableItem(getTenantId(req), parsed.data, req.authUser!, req.ip);
+    res.status(parsed.data.id ? 200 : 201).json({ item });
+  } catch (err) {
+    next(err);
+  }
+});
+app.delete('/api/finance/statements/payables/:id', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    res.json(store.deleteFsOtherPayableItem(getTenantId(req), String(req.params.id), req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/accruals', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsAccrualItemSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid accrual payload.' });
+      return;
+    }
+    const item = store.upsertFsAccrualItem(getTenantId(req), parsed.data, req.authUser!, req.ip);
+    res.status(parsed.data.id ? 200 : 201).json({ item });
+  } catch (err) {
+    next(err);
+  }
+});
+app.delete('/api/finance/statements/accruals/:id', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    res.json(store.deleteFsAccrualItem(getTenantId(req), String(req.params.id), req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/inventory', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsInventoryItemSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid inventory payload.' });
+      return;
+    }
+    const item = store.upsertFsInventoryItem(getTenantId(req), parsed.data, req.authUser!, req.ip);
+    res.status(parsed.data.id ? 200 : 201).json({ item });
+  } catch (err) {
+    next(err);
+  }
+});
+app.delete('/api/finance/statements/inventory/:id', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    res.json(store.deleteFsInventoryItem(getTenantId(req), String(req.params.id), req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/finance/statements/notes', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsNoteItemSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid note payload.' });
+      return;
+    }
+    const item = store.upsertFsNoteItem(getTenantId(req), parsed.data, req.authUser!, req.ip);
+    res.status(parsed.data.id ? 200 : 201).json({ item });
+  } catch (err) {
+    next(err);
+  }
+});
+app.delete('/api/finance/statements/notes/:id', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    res.json(store.deleteFsNoteItem(getTenantId(req), String(req.params.id), req.authUser!, req.ip));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Approval Workflow: Bursar prepares -> Budget Approver/Admin approves & locks -> Admin reopens with reason
+app.post('/api/finance/statements/approvals/prepare', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsApprovalPrepareSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid prepare payload.' });
+      return;
+    }
+    const approval = store.prepareFsApproval(
+      getTenantId(req),
+      parsed.data.financialYearId,
+      parsed.data.remarks,
+      req.authUser!,
+      req.ip
+    );
+    res.json({ approval });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post(
+  '/api/finance/statements/approvals/approve',
+  ...fsReadGuard,
+  (req: AuthenticatedRequest, res, next) => {
+    try {
+      if (rejectFsMassAssignment(req, res)) return;
+      const parsed = fsApprovalApproveSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid approval payload.' });
+        return;
+      }
+      const approval = store.approveFsStatements(
+        getTenantId(req),
+        parsed.data.financialYearId,
+        parsed.data.remarks,
+        req.authUser!,
+        req.ip
+      );
+      res.json({ approval });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+app.post('/api/finance/statements/approvals/reopen', ...fsAdminGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (rejectFsMassAssignment(req, res)) return;
+    const parsed = fsApprovalReopenSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reopen payload.' });
+      return;
+    }
+    const approval = store.reopenFsStatements(
+      getTenantId(req),
+      parsed.data.financialYearId,
+      parsed.data.reason,
+      req.authUser!,
+      req.ip
+    );
+    res.json({ approval });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/finance/statements/backup', ...fsWriteGuard, (req: AuthenticatedRequest, res, next) => {
+  try {
+    const tenantId = getTenantId(req);
+    const backup = store.exportFsTenantBackup(tenantId, req.authUser!, req.ip);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="financial-statements-backup-${tenantId}-${new Date().toISOString().slice(0, 10)}.json"`
+    );
+    res.json(backup);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Communications & Notifications
 const communicationsGuard = [
   requireRole(
@@ -3907,6 +4547,15 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     res.status(err.statusCode).json({ error: err.message, code: err.code });
     return;
   }
+  const bodyErr = err as { type?: string; status?: number; statusCode?: number };
+  if (bodyErr?.type === 'entity.too.large' || bodyErr?.status === 413) {
+    res.status(413).json({ error: 'Request payload is too large.', code: 'PAYLOAD_TOO_LARGE' });
+    return;
+  }
+  if (bodyErr?.type === 'entity.parse.failed' || (err instanceof SyntaxError && bodyErr?.status === 400)) {
+    res.status(400).json({ error: 'Invalid JSON request body.', code: 'INVALID_JSON' });
+    return;
+  }
   const message = IS_PROD ? 'Internal server error' : err instanceof Error ? err.message : 'Internal server error';
   console.error('API Error:', err);
   res.status(500).json({ error: message });
@@ -3940,12 +4589,36 @@ async function attachFrontend() {
     );
   }
 
+  // Keep-alive longer than common reverse-proxy timeouts (60s) to prevent intermittent socket resets
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.on('error', (err) => {
+    console.error('[elimuNest] HTTP server error:', err);
+  });
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`elimuNest SaaS server running on http://0.0.0.0:${PORT}`);
   });
 }
 
 if (!IS_VERCEL && !IS_TEST) {
+  process.on('unhandledRejection', (reason) => {
+    console.error('[elimuNest] Unhandled promise rejection:', reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[elimuNest] Uncaught exception:', err);
+  });
+
+  const handleShutdown = (signal: string) => {
+    console.log(`[elimuNest] Received ${signal}, shutting down gracefully...`);
+    void store.flushRemotePersist().finally(() => {
+      httpServer.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 5000).unref();
+    });
+  };
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
+
   attachFrontend();
 }
 
